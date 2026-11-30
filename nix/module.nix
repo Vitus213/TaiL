@@ -73,6 +73,8 @@ in
           "NIRI_SOCKET"
           "WAYLAND_DISPLAY"
         ];
+        # niri 重启或采集器反复失败时不烧掉启动配额（键属于 [Unit]，放在 [Service] 会被忽略）。
+        StartLimitIntervalSec = 0;
       };
 
       Service = {
@@ -93,7 +95,6 @@ in
         );
         Restart = "on-failure";
         RestartSec = 2;
-        StartLimitIntervalSec = 0;
         LockPersonality = true;
         NoNewPrivileges = true;
         RestrictNamespaces = true;
