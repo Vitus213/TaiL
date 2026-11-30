@@ -443,9 +443,11 @@ pub fn run(server: &str, host: &str, idle_seconds: u32) -> Result<()> {
                 // poll 报告可读后事件仍可能已被其它读取消费；WouldBlock 不是错误
                 // （与 wayland-client 自带 blocking_read 的处理一致）。
                 match guard.read() {
-                    Err(wayland_client::backend::WaylandError::Io(ref error))
+                let result = guard.read();
+                match &result {
+                    Err(wayland_client::backend::WaylandError::Io(error))
                         if error.kind() == io::ErrorKind::WouldBlock => {}
-                    result => {
+                    _ => {
                         result.context("reading Wayland idle events")?;
                     }
                 }
