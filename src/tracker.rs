@@ -442,7 +442,6 @@ pub fn run(server: &str, host: &str, idle_seconds: u32) -> Result<()> {
             if fds[1].revents != 0 {
                 // poll 报告可读后事件仍可能已被其它读取消费；WouldBlock 不是错误
                 // （与 wayland-client 自带 blocking_read 的处理一致）。
-                match guard.read() {
                 let result = guard.read();
                 match &result {
                     Err(wayland_client::backend::WaylandError::Io(error))
