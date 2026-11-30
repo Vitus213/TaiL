@@ -1,0 +1,750 @@
+//! ActivityWatch's synchronous HTTP API, sourced against aw-server-rust
+//! 656f3c97b3b5fb9be96b9e3a60f52c9e5cfdaf67 (ActivityWatch 0.13.2).
+//! See aw-query/src/functions.rs, aw-transform/src/{filter_period,period_union}.rs
+//! and aw-datastore/src/datastore.rs in that revision. In particular, get_events
+//! selects intersecting events and clips BOTH ends; it includes midnight crossers.
+
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Local, LocalResult, NaiveDate, TimeDelta, TimeZone, Utc};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::model::{AppUsage, Snapshot};
+
+const PAGE_SIZE: usize = 512;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+    host: String,
+    window_bucket: String,
+    afk_bucket: String,
+    local_host_header: bool,
+    authorization: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Bucket {
+    hostname: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Event {
+    #[serde(default)]
+    id: Option<i64>,
+    timestamp: DateTime<Utc>,
+    duration: f64,
+    data: EventData,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EventData {
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QuerySummary {
+    apps: Vec<Event>,
+    window_groups: Vec<Event>,
+    window_periods: Vec<Event>,
+    idle_periods: Vec<Event>,
+    afk_periods: Vec<Event>,
+    conflicts: Vec<Event>,
+}
+
+#[derive(Default)]
+struct Totals {
+    apps: BTreeMap<String, i128>,
+    idle: i128,
+    observed: bool,
+}
+
+impl Client {
+    pub fn new(url: &str, host: &str) -> Result<Self> {
+        ensure!(
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            "invalid bucket hostname: expected letters, digits, dots, underscores or hyphens"
+        );
+        let base = url.trim_end_matches('/');
+        let uri: ureq::http::Uri = base.parse().context("invalid ActivityWatch URL")?;
+        ensure!(
+            matches!(uri.scheme_str(), Some("http" | "https")),
+            "ActivityWatch URL must use http or https"
+        );
+        let authority = uri
+            .authority()
+            .context("ActivityWatch URL needs a hostname")?;
+        ensure!(
+            !authority.as_str().contains('@'),
+            "use AW_API_KEY instead of URL credentials"
+        );
+        ensure!(
+            uri.query().is_none(),
+            "ActivityWatch URL must not contain query parameters"
+        );
+        ensure!(
+            matches!(uri.path(), "" | "/" | "/api/0"),
+            "ActivityWatch URL must be a server origin or end in /api/0"
+        );
+        let local_host_header = matches!(
+            authority.host(),
+            "localhost" | "127.0.0.1" | "[::1]" | "::1"
+        );
+        let authorization = match std::env::var("AW_API_KEY") {
+            Ok(key) if !key.is_empty() => {
+                let value = format!("Bearer {key}");
+                ureq::http::HeaderValue::from_str(&value)
+                    .context("AW_API_KEY is not a valid HTTP header")?;
+                Some(value)
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error).context("reading AW_API_KEY"),
+        };
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .user_agent("tailctl")
+            .build()
+            .into();
+        Ok(Self {
+            agent,
+            base: if uri.path() == "/api/0" {
+                base.to_owned()
+            } else {
+                format!("{base}/api/0")
+            },
+            host: host.to_owned(),
+            window_bucket: format!("aw-watcher-window_{host}"),
+            afk_bucket: format!("aw-watcher-afk_{host}"),
+            local_host_header,
+            authorization,
+        })
+    }
+
+    fn headers<B>(&self, mut request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        // 0.13.2's DNS-rebinding guard accepts localhost and 127.0.0.1 only.
+        // Set this only for an explicitly loopback URL, never for a remote URL.
+        if self.local_host_header {
+            request = request.header("Host", "localhost");
+        }
+        if let Some(value) = &self.authorization {
+            request = request.header("Authorization", value.as_str());
+        }
+        request.header("Accept", "application/json")
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let mut response = self
+            .headers(self.agent.get(format!("{}{path}", self.base)))
+            .call()
+            .with_context(|| format!("ActivityWatch GET {path}"))?;
+        response
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("decoding ActivityWatch {path}"))
+    }
+
+    pub fn health(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Info {
+            version: String,
+            hostname: String,
+        }
+        let info: Info = self.get("/info")?;
+        Ok(format!(
+            "ActivityWatch {} ({})",
+            info.version, info.hostname
+        ))
+    }
+
+    pub fn snapshot(&self, date: NaiveDate) -> Result<Snapshot> {
+        let started = Instant::now();
+        let now = Utc::now();
+        let (start, day_end) = day_bounds(date)?;
+        nanos(start)?;
+        nanos(day_end)?;
+        let end = day_end.min(now);
+        let today = now.with_timezone(&Local).date_naive();
+        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
+        let window_exists = self.bucket_exists(&buckets, &self.window_bucket, "currentwindow")?;
+        let afk_exists = self.bucket_exists(&buckets, &self.afk_bucket, "afkstatus")?;
+        let mut snapshot = Snapshot {
+            date: date.to_string(),
+            host: self.host.clone(),
+            active_seconds: 0.0,
+            idle_seconds: 0.0,
+            apps: Vec::new(),
+            current_app: None,
+            current_title: None,
+            status: String::new(),
+        };
+        if !window_exists || !afk_exists {
+            snapshot.status = format!(
+                "collector offline: missing {} bucket for {}",
+                if !window_exists { "window" } else { "AFK" },
+                self.host
+            );
+            return Ok(snapshot);
+        }
+        let totals = if start < end {
+            let summary = self.query_summary(start, end)?;
+            if summary.needs_interval_scan()? {
+                // The pinned query language has no iteration or data-preserving
+                // single-list overlap resolver. Do not double-count imported or
+                // briefly conflicting events during an AFK rollback transition.
+                let mut pages = 0;
+                let windows =
+                    self.events_in_range(&self.window_bucket, start, end, started, &mut pages)?;
+                let afk =
+                    self.events_in_range(&self.afk_bucket, start, end, started, &mut pages)?;
+                interval_totals(&windows, &afk, nanos(start)?, nanos(end)?)?
+            } else {
+                summary.into_totals()?
+            }
+        } else {
+            Totals::default()
+        };
+        snapshot.idle_seconds = totals.idle as f64 / NANOS_PER_SECOND;
+        snapshot.apps = totals
+            .apps
+            .into_iter()
+            .filter(|(_, ns)| *ns > 0)
+            .map(|(app, ns)| AppUsage {
+                app,
+                seconds: ns as f64 / NANOS_PER_SECOND,
+            })
+            .collect();
+        snapshot.apps.sort_unstable_by(|a, b| {
+            b.seconds
+                .total_cmp(&a.seconds)
+                .then_with(|| a.app.cmp(&b.app))
+        });
+        // This is deliberately the same sum shown in the application table.
+        snapshot.active_seconds = snapshot.apps.iter().map(|app| app.seconds).sum();
+        if date != today {
+            snapshot.status = if totals.observed {
+                format!("history: {date}")
+            } else {
+                format!("no data yet for {date}")
+            };
+            return Ok(snapshot);
+        }
+        ensure!(
+            started.elapsed() < SNAPSHOT_TIMEOUT,
+            "ActivityWatch snapshot exceeded 20 seconds"
+        );
+        let window = self.latest(&self.window_bucket, now)?;
+        let afk = self.latest(&self.afk_bucket, now)?;
+        let (status, current) = live_status(window.as_ref(), afk.as_ref(), now)?;
+        snapshot.status = if !totals.observed {
+            format!("no data yet for {date}; {status}")
+        } else {
+            status
+        };
+        if current {
+            snapshot.current_app = window.as_ref().and_then(|event| event.data.app.clone());
+            snapshot.current_title = window.as_ref().and_then(|event| event.data.title.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn bucket_exists(
+        &self,
+        buckets: &HashMap<String, Bucket>,
+        id: &str,
+        kind: &str,
+    ) -> Result<bool> {
+        let Some(bucket) = buckets.get(id) else {
+            return Ok(false);
+        };
+        ensure!(
+            bucket.hostname == self.host && bucket.kind == kind,
+            "ActivityWatch bucket {id} has unexpected hostname/type (expected {}/{kind})",
+            self.host
+        );
+        Ok(true)
+    }
+
+    fn query_summary(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<QuerySummary> {
+        // Hostnames are restricted above: the pinned AW lexer is not a JSON
+        // string parser (it only unescapes quotes). Never interpolate raw input.
+        let query = format!(
+            r#"
+            windows = query_bucket("{}");
+            afk = query_bucket("{}");
+            awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
+            idle = period_union(filter_keyvals(afk, "status", ["afk"]), []);
+            active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
+            return {{
+                "apps": merge_events_by_keys(active, ["app"]),
+                "window_groups": merge_events_by_keys(windows, ["app"]),
+                "window_periods": period_union(windows, []),
+                "idle_periods": idle,
+                "afk_periods": period_union(afk, []),
+                "conflicts": filter_period_intersect(awake, idle)
+            }};
+        "#,
+            self.window_bucket, self.afk_bucket
+        );
+        let mut response = self.headers(self.agent.post(format!("{}/query/", self.base)))
+            .send_json(json!({"timeperiods": [format!("{}/{}", start.to_rfc3339(), end.to_rfc3339())], "query": [query]}))
+            .context("ActivityWatch query (AFK intersection and application aggregation)")?;
+        let mut results: Vec<QuerySummary> = response
+            .body_mut()
+            .read_json()
+            .context("decoding ActivityWatch query result")?;
+        ensure!(
+            results.len() == 1,
+            "ActivityWatch query returned {} timeperiods, expected one",
+            results.len()
+        );
+        Ok(results.remove(0))
+    }
+
+    fn latest(&self, bucket: &str, now: DateTime<Utc>) -> Result<Option<Event>> {
+        // LIMIT 1 uses the server's descending timestamp order, without loading
+        // history. No lower bound: an old last event must produce OFFLINE.
+        let mut response = self
+            .headers(
+                self.agent
+                    .get(format!("{}/buckets/{bucket}/events", self.base)),
+            )
+            .query("end", now.to_rfc3339())
+            .query("limit", "1")
+            .call()
+            .with_context(|| format!("reading last heartbeat from {bucket}"))?;
+        let events: Vec<Event> = response
+            .body_mut()
+            .read_json()
+            .context("decoding last heartbeat")?;
+        ensure!(events.len() <= 1, "ActivityWatch ignored event limit");
+        Ok(events.into_iter().next())
+    }
+
+    fn events_in_range(
+        &self,
+        bucket: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        started: Instant,
+        pages: &mut usize,
+    ) -> Result<Vec<Event>> {
+        let mut pending = vec![(start, end)];
+        let mut events = Vec::new();
+        while let Some((left, right)) = pending.pop() {
+            ensure!(
+                started.elapsed() < SNAPSHOT_TIMEOUT,
+                "ActivityWatch interval scan exceeded 20 seconds"
+            );
+            *pages += 1;
+            ensure!(
+                *pages <= 4096,
+                "ActivityWatch interval scan exceeded 4096 pages"
+            );
+            let mut response = self
+                .headers(
+                    self.agent
+                        .get(format!("{}/buckets/{bucket}/events", self.base)),
+                )
+                .query("start", left.to_rfc3339())
+                .query("end", right.to_rfc3339())
+                .query("limit", PAGE_SIZE.to_string())
+                .call()
+                .with_context(|| format!("reading events from {bucket}"))?;
+            let page: Vec<Event> = response
+                .body_mut()
+                .read_json()
+                .context("decoding event page")?;
+            ensure!(page.len() <= PAGE_SIZE, "ActivityWatch ignored page size");
+            if page.len() == PAGE_SIZE {
+                // 0.13.2 has no offset cursor. Partition the TIME interval, not
+                // event timestamps: clipping means a timestamp cursor would
+                // drop long events and events tied at midnight.
+                let width = (right - left)
+                    .num_nanoseconds()
+                    .context("event range is too large")?;
+                ensure!(
+                    width > 1,
+                    "too many coincident ActivityWatch events to page without loss"
+                );
+                let middle = left + TimeDelta::nanoseconds(width / 2);
+                pending.push((middle, right));
+                pending.push((left, middle));
+            } else {
+                events.extend(page);
+            }
+        }
+        Ok(events)
+    }
+}
+
+impl QuerySummary {
+    fn needs_interval_scan(&self) -> Result<bool> {
+        let windows = duration_sum(&self.window_groups)?;
+        let union = duration_sum(&self.window_periods)?;
+        // Integer nanoseconds avoid sum_durations(), which truncates to
+        // milliseconds in the pinned server. Any positive conflict matters.
+        Ok(windows != union || duration_sum(&self.conflicts)? > 0)
+    }
+
+    fn into_totals(self) -> Result<Totals> {
+        let mut totals = Totals {
+            idle: duration_sum(&self.idle_periods)?,
+            observed: duration_sum(&self.window_periods)? > 0
+                || duration_sum(&self.afk_periods)? > 0,
+            ..Totals::default()
+        };
+        for event in self.apps {
+            let ns = duration_nanos(event.duration)? as i128;
+            let app = event
+                .data
+                .app
+                .context("aggregated ActivityWatch event has no app")?;
+            if !app.is_empty() {
+                *totals.apps.entry(app).or_default() += ns;
+            }
+        }
+        Ok(totals)
+    }
+}
+
+fn nanos(time: DateTime<Utc>) -> Result<i64> {
+    time.timestamp_nanos_opt()
+        .context("ActivityWatch timestamp is outside its nanosecond range")
+}
+
+fn duration_nanos(seconds: f64) -> Result<i64> {
+    ensure!(
+        seconds.is_finite() && seconds >= 0.0 && seconds * NANOS_PER_SECOND < i64::MAX as f64,
+        "ActivityWatch returned invalid duration: {seconds}"
+    );
+    Ok((seconds * NANOS_PER_SECOND).round() as i64)
+}
+
+fn duration_sum(events: &[Event]) -> Result<i128> {
+    events.iter().try_fold(0_i128, |sum, event| {
+        Ok(sum + duration_nanos(event.duration)? as i128)
+    })
+}
+
+fn event_end(event: &Event) -> Result<DateTime<Utc>> {
+    event
+        .timestamp
+        .checked_add_signed(TimeDelta::nanoseconds(duration_nanos(event.duration)?))
+        .context("ActivityWatch event end overflows timestamp")
+}
+
+fn live_status(
+    window: Option<&Event>,
+    afk: Option<&Event>,
+    now: DateTime<Utc>,
+) -> Result<(String, bool)> {
+    let Some(window) = window else {
+        return Ok(("collector offline: no window heartbeat".into(), false));
+    };
+    let Some(afk) = afk else {
+        return Ok(("collector offline: no AFK heartbeat".into(), false));
+    };
+    let window_age = (now - event_end(window)?).max(TimeDelta::zero());
+    let afk_age = (now - event_end(afk)?).max(TimeDelta::zero());
+    let age = window_age.max(afk_age);
+    let seconds = age.num_seconds();
+    if age > TimeDelta::seconds(120) {
+        return Ok((
+            format!("collector offline: {seconds}s since last heartbeat"),
+            false,
+        ));
+    }
+    if age > TimeDelta::seconds(30) {
+        return Ok((
+            format!("collector stale: {seconds}s since last heartbeat"),
+            false,
+        ));
+    }
+    match afk.data.status.as_deref() {
+        Some("afk") => Ok(("idle".into(), false)),
+        Some("not-afk") => match window.data.app.as_deref() {
+            Some(app) if !app.is_empty() => Ok(("recording".into(), true)),
+            _ => Ok(("no focus".into(), false)),
+        },
+        _ => Ok(("collector offline: unknown AFK status".into(), false)),
+    }
+}
+
+fn day_bounds(date: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let next = date.succ_opt().context("date has no following day")?;
+    Ok((local_day_start(date)?, local_day_start(next)?))
+}
+
+fn local_day_start(date: NaiveDate) -> Result<DateTime<Utc>> {
+    let midnight = date.and_hms_opt(0, 0, 0).context("invalid midnight")?;
+    // A few timezones move clocks at midnight. A repeated midnight starts at
+    // its earliest occurrence; a skipped midnight starts at the first real
+    // instant in that calendar date. Find the transition with second precision.
+    match Local.from_local_datetime(&midnight) {
+        LocalResult::Single(time) => return Ok(time.with_timezone(&Utc)),
+        LocalResult::Ambiguous(a, b) => return Ok(a.min(b).with_timezone(&Utc)),
+        LocalResult::None => {}
+    }
+    for minute in 1..=1440 {
+        let candidate = midnight + TimeDelta::minutes(minute);
+        let Some(time) = Local.from_local_datetime(&candidate).earliest() else {
+            continue;
+        };
+        ensure!(
+            candidate.date() == date,
+            "local calendar date {date} does not exist in this timezone"
+        );
+        let before = candidate - TimeDelta::minutes(1);
+        for second in 1..=60 {
+            if let Some(first) = Local
+                .from_local_datetime(&(before + TimeDelta::seconds(second)))
+                .earliest()
+            {
+                return Ok(first.with_timezone(&Utc));
+            }
+        }
+        return Ok(time.with_timezone(&Utc));
+    }
+    bail!("cannot resolve local start of {date}")
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Window(usize),
+    Awake,
+    Idle,
+}
+
+#[derive(Clone, Copy)]
+struct Boundary {
+    time: i64,
+    kind: Kind,
+    entering: bool,
+}
+
+/// Sweep half-open intervals once. AFK wins contradictory AFK records; among
+/// overlapping windows, the newest start (then event id) owns each instant.
+/// No focus explicitly supersedes older applications. Gaps remain unrecorded.
+fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Result<Totals> {
+    let mut boundaries = Vec::with_capacity((windows.len() + afk.len()) * 2);
+    let mut totals = Totals::default();
+    let mut add = |event: &Event, kind: Kind| -> Result<()> {
+        let left = nanos(event.timestamp)?.max(start);
+        let right = nanos(event_end(event)?)?.min(end);
+        if left < right {
+            boundaries.push(Boundary {
+                time: left,
+                kind,
+                entering: true,
+            });
+            boundaries.push(Boundary {
+                time: right,
+                kind,
+                entering: false,
+            });
+            totals.observed = true;
+        }
+        Ok(())
+    };
+    for (index, event) in windows.iter().enumerate() {
+        add(event, Kind::Window(index))?;
+    }
+    for event in afk {
+        match event.data.status.as_deref() {
+            Some("not-afk") => add(event, Kind::Awake)?,
+            Some("afk") => add(event, Kind::Idle)?,
+            _ => bail!("ActivityWatch AFK event has unknown status"),
+        }
+    }
+    boundaries.sort_unstable_by_key(|boundary| boundary.time);
+    let mut heap = BinaryHeap::<(i64, i64, usize)>::new();
+    let mut present = vec![false; windows.len()];
+    let (mut awake, mut idle) = (0_usize, 0_usize);
+    let mut previous = start;
+    let mut index = 0;
+    while index < boundaries.len() {
+        let time = boundaries[index].time;
+        let elapsed = (time - previous) as i128;
+        if idle > 0 {
+            totals.idle += elapsed;
+        } else if awake > 0
+            && let Some(&(_, _, current)) = heap.peek()
+            && let Some(app) = windows[current]
+                .data
+                .app
+                .as_deref()
+                .filter(|app| !app.is_empty())
+        {
+            if let Some(total) = totals.apps.get_mut(app) {
+                *total += elapsed;
+            } else {
+                totals.apps.insert(app.to_owned(), elapsed);
+            }
+        }
+        while index < boundaries.len() && boundaries[index].time == time {
+            let boundary = boundaries[index];
+            match boundary.kind {
+                Kind::Window(current) => {
+                    present[current] = boundary.entering;
+                    if boundary.entering {
+                        heap.push((
+                            nanos(windows[current].timestamp)?,
+                            windows[current].id.unwrap_or(0),
+                            current,
+                        ));
+                    }
+                }
+                Kind::Awake => {
+                    if boundary.entering {
+                        awake += 1
+                    } else {
+                        awake -= 1
+                    }
+                }
+                Kind::Idle => {
+                    if boundary.entering {
+                        idle += 1
+                    } else {
+                        idle -= 1
+                    }
+                }
+            }
+            index += 1;
+        }
+        while heap
+            .peek()
+            .is_some_and(|&(_, _, current)| !present[current])
+        {
+            heap.pop();
+        }
+        previous = time;
+    }
+    Ok(totals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(start: i64, duration: i64, app: Option<&str>, status: Option<&str>) -> Event {
+        Event {
+            id: Some(start),
+            timestamp: DateTime::from_timestamp(start, 0).unwrap(),
+            duration: duration as f64,
+            data: EventData {
+                app: app.map(str::to_owned),
+                title: None,
+                status: status.map(str::to_owned),
+            },
+        }
+    }
+
+    fn totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Totals {
+        interval_totals(windows, afk, start * 1_000_000_000, end * 1_000_000_000).unwrap()
+    }
+
+    fn seconds(value: i128) -> i128 {
+        value / 1_000_000_000
+    }
+
+    #[test]
+    fn afk_intersection_preserves_gaps_and_half_open_boundaries() {
+        let windows = [event(0, 20, Some("editor"), None)];
+        let afk = [
+            event(2, 3, None, Some("not-afk")),
+            event(7, 2, None, Some("not-afk")),
+            event(9, 4, None, Some("afk")),
+        ];
+        let totals = totals(&windows, &afk, 0, 20);
+        assert_eq!(seconds(totals.apps["editor"]), 5);
+        assert_eq!(seconds(totals.idle), 4);
+    }
+
+    #[test]
+    fn midnight_crossers_and_future_ends_are_clipped() {
+        let windows = [event(86_390, 40, Some("editor"), None)];
+        let afk = [event(86_380, 80, None, Some("not-afk"))];
+        let totals = totals(&windows, &afk, 86_400, 86_420);
+        assert_eq!(seconds(totals.apps["editor"]), 20);
+        assert_eq!(totals.idle, 0);
+    }
+
+    #[test]
+    fn overlapping_windows_and_afk_never_double_count() {
+        let windows = [
+            event(0, 20, Some("editor"), None),
+            event(5, 10, Some("browser"), None),
+        ];
+        let afk = [
+            event(0, 20, None, Some("not-afk")),
+            event(3, 15, None, Some("not-afk")),
+            event(10, 2, None, Some("afk")),
+        ];
+        let totals = totals(&windows, &afk, 0, 20);
+        assert_eq!(seconds(totals.apps["editor"]), 10);
+        assert_eq!(seconds(totals.apps["browser"]), 8);
+        assert_eq!(seconds(totals.idle), 2);
+        assert_eq!(
+            seconds(totals.apps.values().sum::<i128>() + totals.idle),
+            20
+        );
+    }
+
+    #[test]
+    fn no_focus_overrides_old_window_without_filling_gaps() {
+        let windows = [
+            event(0, 10, Some("editor"), None),
+            event(3, 4, Some(""), None),
+            event(15, 2, Some("terminal"), None),
+        ];
+        let afk = [event(0, 20, None, Some("not-afk"))];
+        let totals = totals(&windows, &afk, 0, 20);
+        assert_eq!(seconds(totals.apps["editor"]), 6);
+        assert_eq!(seconds(totals.apps["terminal"]), 2);
+        assert_eq!(totals.idle, 0);
+    }
+
+    #[test]
+    fn old_final_event_is_not_live_and_afk_must_also_be_recent() {
+        let now = DateTime::from_timestamp(500, 0).unwrap();
+        let old = event(0, 20, Some("editor"), None);
+        let fresh = event(490, 10, Some("editor"), None);
+        let afk = event(0, 20, None, Some("not-afk"));
+        let (status, current) = live_status(Some(&old), Some(&afk), now).unwrap();
+        assert!(status.starts_with("collector offline:"));
+        assert!(!current);
+        assert!(!live_status(Some(&fresh), Some(&afk), now).unwrap().1);
+        let afk = event(490, 10, None, Some("afk"));
+        assert_eq!(
+            live_status(Some(&fresh), Some(&afk), now).unwrap(),
+            ("idle".into(), false)
+        );
+        let awake = event(490, 10, None, Some("not-afk"));
+        let just_stale = now + TimeDelta::milliseconds(30_001);
+        assert!(
+            live_status(Some(&fresh), Some(&awake), just_stale)
+                .unwrap()
+                .0
+                .starts_with("collector stale:")
+        );
+    }
+}

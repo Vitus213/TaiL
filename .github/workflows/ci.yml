@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
 env:
   RUST_BACKTRACE: 1
@@ -26,7 +26,7 @@ jobs:
       - name: Format Check
         run: |
           nix develop --command cargo fmt --check
-          nix develop --command sh -c 'nixfmt --check flake.nix shell.nix nix/*.nix'
+          nix shell nixpkgs#nixfmt-rfc-style --command nixfmt --check flake.nix nix/module.nix
 
   build:
     name: Build
@@ -49,4 +49,4 @@ jobs:
 
       - name: Build
         run: |
-          nix build .#tail-app .#tail-service --print-build-logs
+          nix build .#default --print-build-logs

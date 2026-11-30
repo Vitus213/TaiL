@@ -1,85 +1,130 @@
-# TaiL - Window time tracker for Hyprland/Wayland
+# tailctl（TaiL v2）
 
-![Rust](https://img.shields.io/badge/rust-1.84+-orange.svg)
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
+> niri 桌面的时间记录：事件驱动采集器 + ActivityWatch 存储 + htop 风格的终端看板。
 
-专为 Hyprland/Wayland 设计的窗口使用时间追踪工具，参考 Windows 下 Tai 软件和 ActivityWatch 的设计理念。
+v1 的 Hyprland IPC 采集与 egui 图形界面（tag `v1-gui`）已被整体替换：桌面上不再有常驻
+GUI，采集器 `tailctl watch` 常驻内存约 5 MB，看板 `tailctl` 只在打开时运行。
 
-## 功能特性
+## 架构
 
-- **自动窗口追踪** - 通过 Hyprland IPC 实时监听窗口活动
-- **可视化统计** - 原生 GUI 界面展示使用数据
-- **AFK 检测** - 自动检测空闲时间
-- **目标限制** - 设置应用使用时长限制和提醒
-- **多维度统计** - 按小时/天/周/月查看时间分布
-
-## 界面预览
-
-![TaiL 界面](index.png)
-
-## 快速开始
-
-### NixOS 用户
-
-```bash
-# 直接运行（无需安装）
-nix run github:vitus213/tail
-
-# 或安装到系统
-nix profile install github:vitus213/tail
+```mermaid
+flowchart LR
+  niri["niri event-stream<br/>(NIRI_SOCKET)"] -->|焦点 / 标题 / 窗口变化| watch["tailctl watch"]
+  idle["ext-idle-notify v2<br/>(Wayland)"] -->|Idled / Resumed| watch
+  watch -->|"/api/0/buckets/<br/>aw-watcher-{window,afk}_<host>/events<br/>显式 ID upsert"| aw["aw-server-rust<br/>127.0.0.1:5600"]
+  tui["tailctl（TUI / status）"] -->|REST 查询 + AFK 交集| aw
+  web["aw-webui / 其他 ActivityWatch 客户端"] --> aw
 ```
 
-详细安装指南请查看 [安装文档](docs/user/installation.md)。
+- **采集**：直接连 niri IPC socket 订阅 `EventStream`（无子进程、无轮询），用
+  `ext-idle-notify-v1` v2 的 `get_input_idle_notification` 判断空闲；单线程 `poll`
+  同时等待 niri、Wayland 与信号，一个轻量线程负责 HTTP 写入。
+- **存储**：ActivityWatch 兼容的两个 bucket：`aw-watcher-window_<host>`（`app`/`title`）
+  与 `aw-watcher-afk_<host>`（`status`）。aw-webui、aw-sync 等生态工具可直接读取。
+- **看板**：ratatui 终端界面，只通过 REST 读取，不做本地缓存或数据库。
 
-### 其他 Linux 发行版
+## 记录精度
 
-```bash
-# 使用 Cargo 安装
-cargo install tail
+- 窗口切换、标题变化、焦点清空都在事件到达的瞬间切段；每 10 秒心跳延长当前事件，
+  进程退出前把当前事件裁到最后时刻，异常退出最多丢失最后 10 秒。
+- 无焦点（锁屏、启动器、overview、空工作区）记为 `app=""`，并在查询时与 AFK 一起排除。
+- 空闲超过 `--idle` 秒（默认 180，与 hypridle 的首个 listener 对齐）记为 AFK；AFK 从
+  通知到达时刻回溯 `idle` 秒，并撤回此前推测的活跃尾段，所以短暂离开不会被算作使用。
+- 挂起、时钟跳变或长时间无法观察时截断到已知时刻，唤醒后保持 AFK 直到检测到新输入。
+- 看板里的“活跃时长”= 窗口事件 ∩ not-afk 事件，跨日事件按本地日历午夜裁剪。
 
-# 或从源码构建
-git clone https://github.com/vitus213/tail.git
-cd tail
-cargo build --release
+aw-server-rust 0.13.2 的 `heartbeat` 端点按“最大 endtime”改写行，同 endtime 的多条区间会
+被一起覆盖，因此窗口与 AFK 都改用 `/events` 显式 ID upsert：首次插入取回 ID，之后按 ID
+延长或裁剪。
+
+## 安装（NixOS + Home Manager）
+
+在 nix-config 里添加 input 并启用模块：
+
+```nix
+# flake.nix
+inputs.tailctl = {
+  url = "github:Vitus213/TaiL";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+
+# 桌面 home 模块（需要 niri 会话）
+{ tailctl, ... }: {
+  imports = [ tailctl.homeManagerModules.default ];
+  services.tailctl.enable = true;
+}
 ```
+
+模块会一并启用 `services.activitywatch`（`pkgs.aw-server-rust`，默认 127.0.0.1:5600），
+安装 `tailctl`，并注册用户服务 `tailctl.service`：`BindsTo=niri.service`，随 niri
+启停；要求会话环境里有 `NIRI_SOCKET` 与 `WAYLAND_DISPLAY`（niri `--session` 会导入）。
+
+可选参数：
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `services.tailctl.idleSeconds` | `180` | 无输入多少秒算 AFK |
+| `services.tailctl.server.url` | `http://127.0.0.1:5600` | ActivityWatch 地址 |
+| `services.tailctl.server.enable` | `true` | 是否由本模块启用 aw-server-rust |
+| `services.tailctl.hostname` | `null` | bucket 主机名，默认系统 hostname |
+| `services.tailctl.extraOptions` | `[]` | 追加给 `tailctl watch` 的参数 |
+
+其他发行版：`nix run github:Vitus213/TaiL`，或自行运行 `aw-server-rust` 后执行
+`tailctl watch --server http://127.0.0.1:5600`。
 
 ## 使用
 
 ```bash
-# 启动后台服务
-tail-service
-
-# 运行 GUI 查看统计
-tail-app
+tailctl                   # 今天（默认 1 秒刷新）
+tailctl --date 2026-11-30 # 指定日期
+tailctl --host apollo --server http://127.0.0.1:5600   # 看其他机器的 bucket
+tailctl status            # 一次性文本摘要（脚本 / Noctalia 组件可用）
+tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
 ```
 
-## 文档
+| 按键 | 作用 |
+| --- | --- |
+| `j` / `k` | 选择应用 |
+| `←` / `→` | 前一天 / 后一天 |
+| `t` | 回到今天 |
+| `r` | 立即刷新 |
+| `/` | 搜索应用（Enter 应用，Esc 清除） |
+| `s` | 按时长 / 名称排序 |
+| `?` | 帮助 |
+| `q` / `Esc` / `Ctrl+C` | 退出 |
 
-- [用户指南](docs/user/) - 安装、配置和使用说明
-- [开发文档](docs/developer/) - 架构、开发和贡献指南
+顶栏状态：`LIVE recording` 正在记录，`LIVE idle` 空闲，`no focus` 无焦点窗口，
+`collector stale/offline` 采集器超过 30 s / 120 s 没有心跳，`STALE` 表示服务器请求失败
+（保留上一帧数据但不再标 LIVE）。
 
-## 项目结构
+## 数据与隐私
 
+窗口标题会原样写入本机 `~/.local/share/activitywatch/aw-server-rust/` 的 SQLite，
+不对外上传。aw-server 只监听 127.0.0.1；如需鉴权，设置 `AW_API_KEY`，tailctl 会以
+`Authorization: Bearer` 发送（0.13.2 本身不校验，供后续版本使用）。
+
+## 验证
+
+```bash
+systemctl --user status tailctl.service activitywatch.service
+tailctl status
+curl -s -H 'Host: localhost' http://127.0.0.1:5600/api/0/buckets/ | head
 ```
-tail/
-├── tail-core/        # 核心数据模型和数据库
-├── tail-hyprland/    # Hyprland IPC 客户端
-├── tail-afk/         # AFK 检测模块
-├── tail-gui/         # egui 界面
-├── tail-service/     # 后台服务
-└── tail-app/         # 应用入口
+
+停止记录：`systemctl --user stop tailctl.service`；卸载：删除模块声明后重新部署，
+数据库文件保留。
+
+## 开发
+
+```bash
+nix develop            # rust-analyzer / rustfmt / clippy / pkg-config / wayland
+cargo test
+cargo clippy --all-targets -- -D warnings
+nix build .#default
 ```
 
-## 技术栈
-
-| 类别 | 技术 |
-|------|------|
-| 语言 | Rust 1.84+ |
-| 运行时 | Tokio |
-| 数据库 | SQLite |
-| GUI | egui/eframe |
-| 构建 | Nix Flakes |
+需要 Rust 1.85+（edition 2024）。没有 tokio、reqwest、数据库或图形依赖。
 
 ## 许可证
 
-MIT License
+MIT

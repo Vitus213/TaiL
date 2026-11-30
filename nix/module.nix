@@ -1,108 +1,110 @@
+# Home Manager 模块：tailctl 采集器 + ActivityWatch 服务器（aw-server-rust）。
+# 采集器依赖 niri 会话环境（NIRI_SOCKET、WAYLAND_DISPLAY），随 niri.service 启停。
+{ lib, flake }:
 {
   config,
-  lib,
   pkgs,
   ...
 }:
-with lib;
 let
-  cfg = config.services.tail;
+  cfg = config.services.tailctl;
 in
 {
-  options.services.tail = {
-    enable = mkEnableOption "TaiL window time tracker service";
+  options.services.tailctl = {
+    enable = lib.mkEnableOption "tailctl niri time tracker";
 
-    package = mkOption {
-      type = types.package;
-      default = pkgs.tail-service;
-      defaultText = literalExpression "pkgs.tail-service";
-      description = "The TaiL service package to use.";
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = flake.packages.${pkgs.system}.default;
+      defaultText = lib.literalExpression "tailctl.packages.\${pkgs.system}.default";
+      description = "The tailctl package to use.";
     };
 
-    guiPackage = mkOption {
-      type = types.package;
-      default = pkgs.tail-app;
-      defaultText = literalExpression "pkgs.tail-app";
-      description = "The TaiL GUI application package to use.";
-    };
-
-    installGui = mkOption {
-      type = types.bool;
+    server.enable = lib.mkOption {
+      type = lib.types.bool;
       default = true;
-      description = "Whether to install the TaiL GUI application.";
+      description = "Run aw-server-rust through services.activitywatch.";
     };
 
-    user = mkOption {
-      type = types.str;
-      default = "user";
-      description = "User to run the TaiL service as.";
+    server.url = lib.mkOption {
+      type = lib.types.str;
+      default = "http://127.0.0.1:5600";
+      description = "ActivityWatch REST API base URL.";
     };
 
-    afkTimeout = mkOption {
-      type = types.int;
-      default = 300;
-      description = "AFK timeout in seconds (default: 300 = 5 minutes).";
+    idleSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 180;
+      description = "Seconds without input before the session counts as AFK.";
     };
 
-    logLevel = mkOption {
-      type = types.enum [
-        "error"
-        "warn"
-        "info"
-        "debug"
-        "trace"
+    hostname = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Bucket hostname; null uses the system hostname.";
+    };
+
+    extraOptions = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "--host"
+        "apollo"
       ];
-      default = "info";
-      description = "Log level for the service.";
-    };
-
-    autoStart = mkOption {
-      type = types.bool;
-      default = true;
-      description = "Whether to start TaiL service automatically.";
+      description = "Extra arguments appended to tailctl watch.";
     };
   };
 
-  config = mkIf cfg.enable {
-    # 确保包可用
-    environment.systemPackages = [ cfg.package ] ++ (lib.optional cfg.installGui cfg.guiPackage);
+  config = lib.mkIf cfg.enable {
+    services.activitywatch = lib.mkIf cfg.server.enable {
+      enable = true;
+      package = pkgs.aw-server-rust;
+    };
 
-    # Systemd 用户服务
-    systemd.user.services.tail = {
-      description = "TaiL Window Time Tracker Service";
-      documentation = [ "https://github.com/Vitus213/tail" ];
+    home.packages = [ cfg.package ];
 
-      wantedBy = mkIf cfg.autoStart [ "graphical-session.target" ];
-      after = [ "graphical-session.target" ];
-      partOf = [ "graphical-session.target" ];
-
-      serviceConfig = {
-        Type = "simple";
-        ExecStart = "${cfg.package}/bin/tail-service";
-        Restart = "on-failure";
-        RestartSec = "5s";
-
-        # 日志输出
-        StandardOutput = "journal";
-        StandardError = "journal";
-
-        # 环境变量
-        Environment = [
-          "RUST_LOG=${cfg.logLevel}"
-          "RUST_BACKTRACE=1"
-        ];
-
-        # 安全设置
-        PrivateTmp = true;
-        ProtectSystem = "strict";
-        ProtectHome = "read-only";
-        NoNewPrivileges = true;
-
-        # 允许写入数据目录
-        ReadWritePaths = [
-          "%h/.local/share/tail"
+    systemd.user.services.tailctl = {
+      Unit = {
+        Description = "tailctl niri time tracker (ActivityWatch watcher)";
+        Documentation = "https://github.com/Vitus213/TaiL";
+        BindsTo = [ "niri.service" ];
+        After = [ "niri.service" ] ++ lib.optional cfg.server.enable "activitywatch.service";
+        ConditionEnvironment = [
+          "NIRI_SOCKET"
+          "WAYLAND_DISPLAY"
         ];
       };
+
+      Service = {
+        ExecStart = lib.concatStringsSep " " (
+          [
+            (lib.getExe cfg.package)
+            "watch"
+            "--server"
+            cfg.server.url
+            "--idle"
+            (toString cfg.idleSeconds)
+          ]
+          ++ lib.optionals (cfg.hostname != null) [
+            "--host"
+            cfg.hostname
+          ]
+          ++ cfg.extraOptions
+        );
+        Restart = "on-failure";
+        RestartSec = 2;
+        StartLimitIntervalSec = 0;
+        LockPersonality = true;
+        NoNewPrivileges = true;
+        RestrictNamespaces = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+      };
+
+      Install.WantedBy = [ "niri.service" ];
     };
   };
 }
