@@ -74,6 +74,8 @@ struct Totals {
     observed: bool,
     /// Active nanoseconds per local hour of the requested day.
     hourly: [i128; 24],
+    /// First active instant of the day, in epoch seconds.
+    since: Option<i64>,
 }
 
 impl Client {
@@ -195,6 +197,7 @@ impl Client {
             active_seconds: 0.0,
             idle_seconds: 0.0,
             timeline: [0.0; 24],
+            since: None,
             apps: Vec::new(),
             current_app: None,
             current_title: None,
@@ -227,6 +230,7 @@ impl Client {
             Totals::default()
         };
         snapshot.timeline = totals.hourly.map(|ns| ns as f64 / NANOS_PER_SECOND);
+        snapshot.since = totals.since;
         snapshot.idle_seconds = totals.idle as f64 / NANOS_PER_SECOND;
         snapshot.apps = totals
             .apps
@@ -537,7 +541,9 @@ impl QuerySummary {
                 || duration_sum(&self.afk_periods)? > 0,
             ..Totals::default()
         };
-        for (left, right) in merged_periods(&self.active_periods)? {
+        let active = merged_periods(&self.active_periods)?;
+        totals.since = active.first().map(|(start, _)| start / 1_000_000_000);
+        for (left, right) in active {
             add_interval(&mut totals.hourly, left, right);
         }
         for event in self.apps {
@@ -728,6 +734,7 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
                 totals.apps.insert(app.to_owned(), elapsed);
             }
             add_interval(&mut totals.hourly, previous, time);
+            totals.since.get_or_insert(previous / 1_000_000_000);
         }
         while index < boundaries.len() && boundaries[index].time == time {
             let boundary = boundaries[index];

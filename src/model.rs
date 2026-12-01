@@ -15,6 +15,8 @@ pub struct Snapshot {
     pub idle_seconds: f64,
     /// Active seconds per local hour of `date`.
     pub timeline: [f64; 24],
+    /// First active instant of the day, in epoch seconds.
+    pub since: Option<i64>,
     pub apps: Vec<AppUsage>,
     pub current_app: Option<String>,
     pub current_title: Option<String>,
