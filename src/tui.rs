@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, Timelike};
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -27,10 +27,15 @@ use ratatui::{
 
 use crate::{
     api::Client,
-    model::{Snapshot, format_duration as duration},
+    model::{DayUsage, Snapshot, TitleUsage, format_duration as duration},
 };
 
 type PanicHook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+const TITLES_EVERY: Duration = Duration::from_secs(10);
+const WEEK_EVERY: Duration = Duration::from_secs(30);
+/// Two-row bar glyphs from empty to full.
+const BLOCKS: [&str; 5] = [" ", "▂", "▄", "▆", "█"];
 
 struct TerminalGuard {
     previous_hook: Option<PanicHook>,
@@ -103,6 +108,12 @@ struct View {
     indices: Vec<usize>,
     selected: usize,
     offset: usize,
+    body: Rect,
+    details_date: Option<NaiveDate>,
+    titles: Option<(String, Instant, Vec<TitleUsage>)>,
+    titles_error: Option<String>,
+    week: Option<(Instant, Vec<DayUsage>)>,
+    week_error: Option<String>,
 }
 
 impl View {
@@ -119,6 +130,12 @@ impl View {
             indices: Vec::new(),
             selected: 0,
             offset: 0,
+            body: Rect::new(0, 0, 0, 0),
+            details_date: None,
+            titles: None,
+            titles_error: None,
+            week: None,
+            week_error: None,
         }
     }
 
@@ -144,6 +161,7 @@ impl View {
                 self.error = Some(format!("{error:#}"));
             }
         }
+        self.refresh_details(client);
     }
 
     fn reindex(&mut self) {
@@ -170,6 +188,62 @@ impl View {
         }
         self.selected = self.selected.min(self.indices.len().saturating_sub(1));
         self.offset = self.offset.min(self.selected);
+    }
+
+    /// Secondary queries for the full dashboard run at a slower cadence than
+    /// the per-second snapshot; failures keep the panel and retry later.
+    fn refresh_details(&mut self, client: &Client) {
+        if self.details_date != Some(self.date) {
+            self.details_date = Some(self.date);
+            self.titles = None;
+            self.week = None;
+        }
+        if !wide(self.body) {
+            return;
+        }
+        let selected = self.indices.get(self.selected).and_then(|&index| {
+            self.snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.apps[index].app.clone())
+        });
+        if let Some(app) = selected {
+            let stale = self
+                .titles
+                .as_ref()
+                .is_none_or(|(cached, at, _)| cached != &app || at.elapsed() >= TITLES_EVERY);
+            if stale {
+                let fetched = Instant::now();
+                match client.titles(self.date, &app, 8) {
+                    Ok(titles) => {
+                        self.titles = Some((app, fetched, titles));
+                        self.titles_error = None;
+                    }
+                    Err(error) => {
+                        self.titles_error = Some(format!("{error:#}"));
+                        self.titles = Some((app, fetched, Vec::new()));
+                    }
+                }
+            }
+        } else {
+            self.titles = None;
+        }
+        if self
+            .week
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= WEEK_EVERY)
+        {
+            let fetched = Instant::now();
+            match client.week(self.date) {
+                Ok(days) => {
+                    self.week = Some((fetched, days));
+                    self.week_error = None;
+                }
+                Err(error) => {
+                    self.week_error = Some(format!("{error:#}"));
+                    self.week = Some((fetched, Vec::new()));
+                }
+            }
+        }
     }
 
     fn change_query(&mut self) {
@@ -293,24 +367,46 @@ impl View {
             .split(area);
         self.draw_header(frame, chunks[0]);
         self.draw_status(frame, chunks[1]);
-        if chunks[2].height > 0 {
-            if chunks[2].width >= 90 && chunks[2].height >= 6 {
-                let body = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-                    .split(chunks[2]);
-                self.draw_apps(frame, body[0]);
-                self.draw_focus(frame, body[1]);
-            } else if chunks[2].height >= 9 {
-                let body = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(4), Constraint::Length(4)])
-                    .split(chunks[2]);
-                self.draw_apps(frame, body[0]);
-                self.draw_focus(frame, body[1]);
-            } else {
-                self.draw_apps(frame, chunks[2]);
-            }
+        self.body = chunks[2];
+        if chunks[2].height > 0 && wide(chunks[2]) {
+            // Full dashboard: hourly timeline, three columns, weekly strip.
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Min(0),
+                    Constraint::Length(3),
+                ])
+                .split(chunks[2]);
+            self.draw_timeline(frame, rows[0]);
+            let columns = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(52),
+                    Constraint::Percentage(24),
+                    Constraint::Percentage(24),
+                ])
+                .split(rows[1]);
+            self.draw_apps(frame, columns[0]);
+            self.draw_titles(frame, columns[1]);
+            self.draw_focus(frame, columns[2]);
+            self.draw_week(frame, rows[2]);
+        } else if chunks[2].height > 0 && chunks[2].width >= 90 && chunks[2].height >= 6 {
+            let body = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+                .split(chunks[2]);
+            self.draw_apps(frame, body[0]);
+            self.draw_focus(frame, body[1]);
+        } else if chunks[2].height >= 9 {
+            let body = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(4), Constraint::Length(4)])
+                .split(chunks[2]);
+            self.draw_apps(frame, body[0]);
+            self.draw_focus(frame, body[1]);
+        } else if chunks[2].height > 0 {
+            self.draw_apps(frame, chunks[2]);
         }
         if footer_height > 0 {
             self.draw_footer(frame, chunks[3]);
@@ -574,6 +670,198 @@ impl View {
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
+    fn draw_timeline(&self, frame: &mut Frame<'_>, area: Rect) {
+        let timeline = self.snapshot.as_ref().map(|snapshot| snapshot.timeline);
+        let peak = timeline
+            .map(|hours| hours.iter().copied().fold(0.0, f64::max))
+            .unwrap_or(0.0);
+        let title = if peak > 0.0 {
+            let hour = timeline
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| left.total_cmp(right))
+                .map_or(0, |(hour, _)| hour);
+            format!(
+                " Timeline · active per hour · peak {hour:02}:00 {} ",
+                duration(peak)
+            )
+        } else {
+            " Timeline · active per hour ".to_owned()
+        };
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .title(title)
+            .border_style(dim());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 3 || inner.width < 48 {
+            return;
+        }
+        let now = Local::now();
+        let current = (self.date == now.date_naive()).then_some(now.hour() as usize);
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 24); 24])
+            .split(inner);
+        for (hour, column) in columns.iter().enumerate() {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .split(*column);
+            let value = timeline.map_or(0.0, |hours| seconds(hours[hour]));
+            let levels = (ratio(value, peak) * 8.0).round() as usize;
+            let fill = |level: usize| {
+                BLOCKS[level.min(4)].repeat(usize::from(column.width.saturating_sub(1)))
+            };
+            let bar_style = if current == Some(hour) {
+                Style::default().fg(Color::Green)
+            } else {
+                accent()
+            };
+            frame.render_widget(
+                Paragraph::new(fill(levels.saturating_sub(4))).style(bar_style),
+                rows[0],
+            );
+            frame.render_widget(
+                Paragraph::new(fill(levels.min(4))).style(bar_style),
+                rows[1],
+            );
+            frame.render_widget(
+                Paragraph::new(format!("{hour:02}")).style(if current == Some(hour) {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    dim()
+                }),
+                rows[2],
+            );
+        }
+    }
+
+    fn draw_titles(&self, frame: &mut Frame<'_>, area: Rect) {
+        let app = self
+            .indices
+            .get(self.selected)
+            .and_then(|&index| self.snapshot.as_ref().map(|s| s.apps[index].app.as_str()));
+        let title = match app {
+            Some(app) => format!(" Titles · {app} "),
+            None => " Titles ".to_owned(),
+        };
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .title(title)
+            .border_style(dim());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let lines: Vec<Line> = match app {
+            None => vec![Line::styled(" No application selected", dim())],
+            Some(app) => match &self.titles {
+                Some((cached, _, titles)) if cached == app => {
+                    if titles.is_empty() {
+                        vec![Line::styled(
+                            format!(
+                                " {}",
+                                self.titles_error
+                                    .as_deref()
+                                    .unwrap_or("No window titles recorded")
+                            ),
+                            if self.titles_error.is_some() {
+                                warning()
+                            } else {
+                                dim()
+                            },
+                        )]
+                    } else {
+                        let name_width = usize::from(inner.width.saturating_sub(7)).max(1);
+                        titles
+                            .iter()
+                            .take(usize::from(inner.height))
+                            .map(|title| {
+                                Line::from(vec![
+                                    Span::raw(format!(
+                                        "{:<width$}",
+                                        clip(&title.title, name_width),
+                                        width = name_width
+                                    )),
+                                    Span::styled(duration(title.seconds), dim()),
+                                ])
+                            })
+                            .collect()
+                    }
+                }
+                _ => vec![Line::styled(" Loading…", dim())],
+            },
+        };
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_week(&self, frame: &mut Frame<'_>, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .title(" Last 7 days ")
+            .border_style(dim());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height < 2 || inner.width < 28 {
+            return;
+        }
+        let Some((_, days)) = &self.week else {
+            frame.render_widget(Paragraph::new(" Loading…").style(dim()), inner);
+            return;
+        };
+        if days.is_empty() {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    " {}",
+                    self.week_error.as_deref().unwrap_or("No daily totals")
+                ))
+                .style(warning()),
+                inner,
+            );
+            return;
+        }
+        let peak = days
+            .iter()
+            .map(|day| seconds(day.seconds))
+            .fold(0.0, f64::max);
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 7); 7])
+            .split(inner);
+        for (day, column) in days.iter().zip(columns.iter()) {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(0)])
+                .split(*column);
+            frame.render_widget(
+                Paragraph::new(format!("{}", day.date.format("%a %d"))).style(
+                    if day.date == self.date {
+                        accent()
+                    } else {
+                        dim()
+                    },
+                ),
+                rows[0],
+            );
+            frame.render_widget(
+                Gauge::default()
+                    .ratio(ratio(seconds(day.seconds), peak))
+                    .label(duration(day.seconds))
+                    .gauge_style(accent()),
+                rows[1],
+            );
+        }
+    }
+
     fn draw_footer(&self, frame: &mut Frame<'_>, area: Rect) {
         let text = if self.searching {
             format!("/{}▏  Enter apply · Esc clear", self.query)
@@ -704,6 +992,10 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             warning(),
         ),
         Line::styled("Bars show application share of active time.", dim()),
+        Line::styled(
+            "Wide terminals add an hourly timeline, the selected app's titles and a 7-day strip.",
+            dim(),
+        ),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -715,6 +1007,19 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             .wrap(Wrap { trim: false }),
         popup,
     );
+}
+
+fn wide(body: Rect) -> bool {
+    body.width >= 100 && body.height >= 24
+}
+
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn seconds(value: f64) -> f64 {

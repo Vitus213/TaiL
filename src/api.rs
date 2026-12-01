@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Local, LocalResult, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDate, TimeDelta, TimeZone, Timelike, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::model::{AppUsage, Snapshot};
+use crate::model::{AppUsage, DayUsage, Snapshot, TitleUsage};
 
 const PAGE_SIZE: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,6 +60,7 @@ struct EventData {
 struct QuerySummary {
     apps: Vec<Event>,
     window_groups: Vec<Event>,
+    active_periods: Vec<Event>,
     window_periods: Vec<Event>,
     idle_periods: Vec<Event>,
     afk_periods: Vec<Event>,
@@ -71,6 +72,8 @@ struct Totals {
     apps: BTreeMap<String, i128>,
     idle: i128,
     observed: bool,
+    /// Active nanoseconds per local hour of the requested day.
+    hourly: [i128; 24],
 }
 
 impl Client {
@@ -191,6 +194,7 @@ impl Client {
             host: self.host.clone(),
             active_seconds: 0.0,
             idle_seconds: 0.0,
+            timeline: [0.0; 24],
             apps: Vec::new(),
             current_app: None,
             current_title: None,
@@ -222,6 +226,7 @@ impl Client {
         } else {
             Totals::default()
         };
+        snapshot.timeline = totals.hourly.map(|ns| ns as f64 / NANOS_PER_SECOND);
         snapshot.idle_seconds = totals.idle as f64 / NANOS_PER_SECOND;
         snapshot.apps = totals
             .apps
@@ -266,6 +271,100 @@ impl Client {
         Ok(snapshot)
     }
 
+    /// Active seconds of the viewed date and the six days before it.
+    pub fn week(&self, date: NaiveDate) -> Result<Vec<DayUsage>> {
+        let dates: Vec<NaiveDate> = (0..7)
+            .rev()
+            .filter_map(|ago| date.checked_sub_days(chrono::Days::new(ago)))
+            .collect();
+        let periods: Vec<String> = dates
+            .iter()
+            .map(|day| day_bounds(*day))
+            .collect::<Result<Vec<_>>>()?
+            .iter()
+            .map(|(start, end)| format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()))
+            .collect();
+        let query = format!(
+            r#"
+            windows = query_bucket("{}");
+            afk = query_bucket("{}");
+            awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
+            active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
+            return {{"seconds": sum_durations(active)}};
+        "#,
+            self.window_bucket, self.afk_bucket
+        );
+        let results: Vec<QueryDay> = self.query(&periods, &query, "daily active totals")?;
+        ensure!(
+            results.len() == dates.len(),
+            "ActivityWatch returned {} of {} daily totals",
+            results.len(),
+            dates.len()
+        );
+        Ok(dates
+            .into_iter()
+            .zip(results)
+            .map(|(date, day)| DayUsage {
+                date,
+                seconds: day.seconds,
+            })
+            .collect())
+    }
+
+    /// Window titles of one application on the viewed date, longest first.
+    pub fn titles(&self, date: NaiveDate, app: &str, limit: usize) -> Result<Vec<TitleUsage>> {
+        // The pinned query lexer only unescapes quotes; reject anything else
+        // that would need a real JSON string parser.
+        ensure!(
+            !app.contains(['\\', '\n']),
+            "application name cannot be quoted in a query: {app:?}"
+        );
+        let (start, day_end) = day_bounds(date)?;
+        let end = day_end.min(Utc::now());
+        let app = serde_json::to_string(app).context("encoding application name")?;
+        let query = format!(
+            r#"
+            windows = query_bucket("{}");
+            afk = query_bucket("{}");
+            awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
+            active = filter_period_intersect(filter_keyvals(windows, "app", [{}]), awake);
+            return {{"titles": merge_events_by_keys(active, ["title"])}};
+        "#,
+            self.window_bucket, self.afk_bucket, app
+        );
+        let period = format!("{}/{}", start.to_rfc3339(), end.to_rfc3339());
+        let mut results: Vec<QueryTitles> = self.query(&[period], &query, "application titles")?;
+        ensure!(
+            results.len() <= 1,
+            "ActivityWatch returned {} timeperiods, expected one",
+            results.len()
+        );
+        let mut titles: Vec<TitleUsage> = results
+            .pop()
+            .map(|result| result.titles)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|event| {
+                event
+                    .data
+                    .title
+                    .filter(|title| !title.is_empty())
+                    .map(|title| TitleUsage {
+                        title,
+                        seconds: event.duration,
+                    })
+            })
+            .collect();
+        titles.sort_unstable_by(|left, right| {
+            right
+                .seconds
+                .total_cmp(&left.seconds)
+                .then_with(|| left.title.cmp(&right.title))
+        });
+        titles.truncate(limit);
+        Ok(titles)
+    }
+
     fn bucket_exists(
         &self,
         buckets: &HashMap<String, Bucket>,
@@ -295,6 +394,7 @@ impl Client {
             active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
             return {{
                 "apps": merge_events_by_keys(active, ["app"]),
+                "active_periods": period_union(active, []),
                 "window_groups": merge_events_by_keys(windows, ["app"]),
                 "window_periods": period_union(windows, []),
                 "idle_periods": idle,
@@ -304,19 +404,34 @@ impl Client {
         "#,
             self.window_bucket, self.afk_bucket
         );
-        let mut response = self.headers(self.agent.post(format!("{}/query/", self.base)))
-            .send_json(json!({"timeperiods": [format!("{}/{}", start.to_rfc3339(), end.to_rfc3339())], "query": [query]}))
-            .context("ActivityWatch query (AFK intersection and application aggregation)")?;
-        let mut results: Vec<QuerySummary> = response
-            .body_mut()
-            .read_json()
-            .context("decoding ActivityWatch query result")?;
+        let mut results: Vec<QuerySummary> = self.query(
+            &[format!("{}/{}", start.to_rfc3339(), end.to_rfc3339())],
+            &query,
+            "AFK intersection and application aggregation",
+        )?;
         ensure!(
             results.len() == 1,
             "ActivityWatch query returned {} timeperiods, expected one",
             results.len()
         );
         Ok(results.remove(0))
+    }
+
+    /// Runs one query over each timeperiod and decodes the per-period results.
+    fn query<T: DeserializeOwned>(
+        &self,
+        timeperiods: &[String],
+        query: &str,
+        what: &str,
+    ) -> Result<Vec<T>> {
+        let mut response = self
+            .headers(self.agent.post(format!("{}/query/", self.base)))
+            .send_json(json!({"timeperiods": timeperiods, "query": [query]}))
+            .with_context(|| format!("ActivityWatch query ({what})"))?;
+        response
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("decoding ActivityWatch {what} result"))
     }
 
     fn latest(&self, bucket: &str, now: DateTime<Utc>) -> Result<Option<Event>> {
@@ -396,6 +511,16 @@ impl Client {
     }
 }
 
+#[derive(Deserialize)]
+struct QueryDay {
+    seconds: f64,
+}
+
+#[derive(Deserialize)]
+struct QueryTitles {
+    titles: Vec<Event>,
+}
+
 impl QuerySummary {
     fn needs_interval_scan(&self) -> Result<bool> {
         let windows = duration_sum(&self.window_groups)?;
@@ -412,6 +537,9 @@ impl QuerySummary {
                 || duration_sum(&self.afk_periods)? > 0,
             ..Totals::default()
         };
+        for (left, right) in merged_periods(&self.active_periods)? {
+            add_interval(&mut totals.hourly, left, right);
+        }
         for event in self.apps {
             let ns = duration_nanos(event.duration)? as i128;
             let app = event
@@ -599,6 +727,7 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
             } else {
                 totals.apps.insert(app.to_owned(), elapsed);
             }
+            add_interval(&mut totals.hourly, previous, time);
         }
         while index < boundaries.len() && boundaries[index].time == time {
             let boundary = boundaries[index];
@@ -639,6 +768,40 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
         previous = time;
     }
     Ok(totals)
+}
+
+/// Sorted, disjoint nanosecond intervals of a period list.
+fn merged_periods(events: &[Event]) -> Result<Vec<(i64, i64)>> {
+    let mut spans = events
+        .iter()
+        .map(|event| Ok((nanos(event.timestamp)?, nanos(event_end(event)?)?)))
+        .collect::<Result<Vec<_>>>()?;
+    spans.retain(|(left, right)| left < right);
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
+    for (left, right) in spans {
+        match merged.last_mut() {
+            Some((_, end)) if left <= *end => *end = (*end).max(right),
+            _ => merged.push((left, right)),
+        }
+    }
+    Ok(merged)
+}
+
+/// Adds one interval to per-hour active totals, splitting at local hour starts.
+fn add_interval(hourly: &mut [i128; 24], from: i64, to: i64) {
+    let mut cursor = from;
+    while cursor < to {
+        let local = DateTime::<Utc>::from_timestamp_nanos(cursor).with_timezone(&Local);
+        let next = local
+            .with_minute(0)
+            .and_then(|start| start.with_second(0))
+            .and_then(|start| (start + TimeDelta::hours(1)).timestamp_nanos_opt())
+            .unwrap_or(to);
+        let end = next.max(cursor + 1).min(to);
+        hourly[local.hour() as usize] += (end - cursor) as i128;
+        cursor = end;
+    }
 }
 
 #[cfg(test)]
@@ -746,5 +909,65 @@ mod tests {
                 .0
                 .starts_with("collector stale:")
         );
+    }
+
+    #[test]
+    fn hourly_totals_split_at_local_hour_boundaries() {
+        let local = Local::now().date_naive().and_hms_opt(10, 30, 0).unwrap();
+        let start = Local
+            .from_local_datetime(&local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let start = start.timestamp_nanos_opt().unwrap();
+        let hour = local.hour() as usize;
+        let mut hourly = [0_i128; 24];
+        add_interval(&mut hourly, start, start + 3_600_000_000_000);
+        assert_eq!(hourly[hour], 1_800_000_000_000);
+        assert_eq!(hourly[(hour + 1) % 24], 1_800_000_000_000);
+        assert_eq!(hourly.iter().sum::<i128>(), 3_600_000_000_000);
+        // An interval that ends exactly on the boundary never touches the next hour.
+        let mut exact = [0_i128; 24];
+        add_interval(
+            &mut exact,
+            start + 1_800_000_000_000,
+            start + 1_800_000_000_000,
+        );
+        assert_eq!(exact.iter().sum::<i128>(), 0);
+    }
+
+    #[test]
+    fn merged_periods_sort_and_join_overlaps() {
+        let events = [
+            event(30, 10, Some("editor"), None),
+            event(0, 15, Some("editor"), None),
+            event(10, 25, Some("editor"), None),
+        ];
+        let spans: Vec<(i64, i64)> = merged_periods(&events)
+            .unwrap()
+            .into_iter()
+            .map(|(left, right)| (left / 1_000_000_000, right / 1_000_000_000))
+            .collect();
+        assert_eq!(spans, vec![(0, 40)]);
+    }
+
+    #[test]
+    fn interval_path_buckets_active_time_per_hour() {
+        let local = Local::now().date_naive().and_hms_opt(23, 30, 0).unwrap();
+        let start = Local.from_local_datetime(&local).single().unwrap();
+        // Range 23:00→00:30; the window 23:30→00:30 straddles local midnight.
+        let base = DateTime::from_timestamp(start.timestamp() - 1_800, 0).unwrap();
+        let windows = [event(base.timestamp() + 1_800, 3_600, Some("editor"), None)];
+        let afk = [event(
+            base.timestamp() + 1_800,
+            3_600,
+            None,
+            Some("not-afk"),
+        )];
+        let base = base.timestamp_nanos_opt().unwrap();
+        let totals = interval_totals(&windows, &afk, base, base + 5_400 * 1_000_000_000).unwrap();
+        assert_eq!(seconds(totals.hourly[23]), 1_800);
+        assert_eq!(seconds(totals.hourly[0]), 1_800);
+        assert_eq!(seconds(totals.apps["editor"]), 3_600);
     }
 }

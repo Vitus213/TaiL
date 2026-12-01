@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,10 +13,24 @@ pub struct Snapshot {
     pub host: String,
     pub active_seconds: f64,
     pub idle_seconds: f64,
+    /// Active seconds per local hour of `date`.
+    pub timeline: [f64; 24],
     pub apps: Vec<AppUsage>,
     pub current_app: Option<String>,
     pub current_title: Option<String>,
     pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TitleUsage {
+    pub title: String,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayUsage {
+    pub date: NaiveDate,
+    pub seconds: f64,
 }
 
 /// 紧凑时长：`42s`、`5m03s`、`1h02m`。
