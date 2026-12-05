@@ -1,6 +1,7 @@
 //! tailctl — niri 时间采集器 + ActivityWatch 终端看板。
 
 mod api;
+mod gui;
 mod icons;
 mod magpie;
 mod model;
@@ -16,12 +17,13 @@ use std::num::{NonZeroU32, NonZeroU64};
 const DEFAULT_SERVER: &str = "http://127.0.0.1:5600";
 const DEFAULT_WEB_LISTEN: &str = "127.0.0.1:5678";
 const USAGE: &str = "\
-tailctl — niri 时间记录、Web 仪表盘与 ActivityWatch 看板
+tailctl — niri 时间记录与原生 Rust Wayland 桌面仪表盘
 
 用法：
-  tailctl open [--listen HOST:PORT]                        打开或聚焦仪表盘桌面窗口（自动拉起服务）
-  tailctl serve [--listen HOST:PORT] [--magpie-host HOST]  启动本地 Web 仪表盘服务（默认 127.0.0.1:5678）
+  tailctl open [--magpie-host HOST]                        一键打开或聚焦原生桌面仪表盘（零浏览器）
+  tailctl gui [--magpie-host HOST] [--snapshot PATH]       前台运行原生 Wayland 桌面仪表盘
   tailctl update [--check] [--tag vX.Y.Z]                  从 GitHub Releases 更新到 ~/.local/bin/tailctl
+  tailctl serve [--listen HOST:PORT] [--magpie-host HOST]  可选：启动本地 Web/HTTP API 服务
   tailctl [tui] [--date YYYY-MM-DD] [--refresh 秒]         终端看板（默认今天）
   tailctl watch [--idle 秒]                                后台采集器（需 niri 会话）
   tailctl status [--json]                                  一次性摘要（支持 JSON 输出）
@@ -37,6 +39,10 @@ enum Command {
         date: NaiveDate,
         refresh: u64,
     },
+    Gui {
+        magpie_host: Option<String>,
+        snapshot: Option<String>,
+    },
     Watch {
         idle: u32,
     },
@@ -48,7 +54,7 @@ enum Command {
         magpie_host: Option<String>,
     },
     Open {
-        listen: String,
+        magpie_host: Option<String>,
     },
     Update {
         check: bool,
@@ -77,6 +83,7 @@ impl Args {
         let mut json = false;
         let mut check = false;
         let mut tag = None;
+        let mut snapshot = None;
 
         while let Some((token, tail)) = rest.split_first() {
             rest = tail;
@@ -111,7 +118,10 @@ impl Args {
                 "--json" => json = true,
                 "--check" => check = true,
                 "--tag" => tag = Some(take_value(&mut rest, token)?),
-                "tui" | "watch" | "status" | "serve" | "open" | "update" if command.is_none() => {
+                "--snapshot" => snapshot = Some(take_value(&mut rest, token)?),
+                "tui" | "gui" | "watch" | "status" | "serve" | "open" | "update"
+                    if command.is_none() =>
+                {
                     command = Some(token.as_str())
                 }
                 other => bail!("未知或重复的参数 `{other}`\n\n{USAGE}"),
@@ -128,40 +138,54 @@ impl Args {
             json,
             check,
             tag,
+            snapshot,
         ) {
-            ("tui", date, refresh, None, None, None, false, false, None) => Command::Tui {
+            ("tui", date, refresh, None, None, None, false, false, None, None) => Command::Tui {
                 date: date.unwrap_or_else(|| chrono::Local::now().date_naive()),
                 refresh: refresh.unwrap_or(1),
             },
-            ("tui", _, _, _, _, _, _, _, _) => {
+            ("tui", _, _, _, _, _, _, _, _, _) => {
                 bail!("`tui` 只接受 `--date` 与 `--refresh`\n\n{USAGE}")
             }
-            ("watch", None, None, Some(idle), None, None, false, false, None) => {
+            ("gui", None, None, None, None, magpie_host, false, false, None, snapshot) => {
+                Command::Gui {
+                    magpie_host,
+                    snapshot,
+                }
+            }
+            ("gui", _, _, _, _, _, _, _, _, _) => {
+                bail!("`gui` 只接受 `--magpie-host` 与 `--snapshot`\n\n{USAGE}")
+            }
+            ("watch", None, None, Some(idle), None, None, false, false, None, None) => {
                 Command::Watch { idle }
             }
-            ("watch", None, None, None, None, None, false, false, None) => {
+            ("watch", None, None, None, None, None, false, false, None, None) => {
                 Command::Watch { idle: 180 }
             }
-            ("watch", _, _, _, _, _, _, _, _) => bail!("`watch` 只接受 `--idle`\n\n{USAGE}"),
-            ("status", None, None, None, None, None, json, false, None) => Command::Status { json },
-            ("status", _, _, _, _, _, _, _, _) => bail!("`status` 只接受 `--json`\n\n{USAGE}"),
-            ("serve", None, None, None, listen, magpie_host, false, false, None) => {
+            ("watch", _, _, _, _, _, _, _, _, _) => bail!("`watch` 只接受 `--idle`\n\n{USAGE}"),
+            ("status", None, None, None, None, None, json, false, None, None) => {
+                Command::Status { json }
+            }
+            ("status", _, _, _, _, _, _, _, _, _) => bail!("`status` 只接受 `--json`\n\n{USAGE}"),
+            ("serve", None, None, None, listen, magpie_host, false, false, None, None) => {
                 Command::Serve {
                     listen: listen.unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_owned()),
                     magpie_host,
                 }
             }
-            ("serve", _, _, _, _, _, _, _, _) => {
+            ("serve", _, _, _, _, _, _, _, _, _) => {
                 bail!("`serve` 只接受 `--listen` 与 `--magpie-host`\n\n{USAGE}")
             }
-            ("open", None, None, None, listen, None, false, false, None) => Command::Open {
-                listen: listen.unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_owned()),
-            },
-            ("open", _, _, _, _, _, _, _, _) => bail!("`open` 只接受 `--listen`\n\n{USAGE}"),
-            ("update", None, None, None, None, None, false, check, tag) => {
+            ("open", None, None, None, None, magpie_host, false, false, None, None) => {
+                Command::Open { magpie_host }
+            }
+            ("open", _, _, _, _, _, _, _, _, _) => {
+                bail!("`open` 只接受 `--magpie-host`\n\n{USAGE}")
+            }
+            ("update", None, None, None, None, None, false, check, tag, None) => {
                 Command::Update { check, tag }
             }
-            ("update", _, _, _, _, _, _, _, _) => {
+            ("update", _, _, _, _, _, _, _, _, _) => {
                 bail!("`update` 只接受 `--check` 与 `--tag`\n\n{USAGE}")
             }
             _ => unreachable!("子命令已由模式限定"),
@@ -270,76 +294,24 @@ fn try_focus_existing_window() -> bool {
     false
 }
 
-fn open_dashboard(listen: &str, server: &str, host: &str) -> Result<()> {
-    use std::net::TcpStream;
+fn open_dashboard(server: &str, host: &str, magpie_host: Option<&str>) -> Result<()> {
     use std::process::{Command as Proc, Stdio};
-    use std::time::Duration;
-
-    let url = format!("http://{listen}");
-    let is_up = listen
-        .parse::<std::net::SocketAddr>()
-        .ok()
-        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok())
-        .is_some();
-
-    if !is_up && let Ok(exe) = std::env::current_exe() {
-        let _ = Proc::new(exe)
-            .args([
-                "serve", "--listen", listen, "--server", server, "--host", host,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(80));
-            if let Ok(addr) = listen.parse::<std::net::SocketAddr>()
-                && TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
-            {
-                break;
-            }
-        }
-    }
 
     if try_focus_existing_window() {
         return Ok(());
     }
 
-    let profile = std::env::var("HOME")
-        .map(|h| format!("{h}/.local/share/webapps/tail-dashboard"))
-        .unwrap_or_else(|_| "/tmp/tail-dashboard-profile".to_owned());
-    let _ = std::fs::create_dir_all(&profile);
-    let first_run = std::path::Path::new(&profile).join("First Run");
-    if !first_run.exists() {
-        let _ = std::fs::write(&first_run, b"");
+    let exe = std::env::current_exe().context("无法获取 tailctl 可执行文件路径")?;
+    let mut cmd = Proc::new(exe);
+    cmd.args(["gui", "--server", server, "--host", host]);
+    if let Some(mh) = magpie_host {
+        cmd.args(["--magpie-host", mh]);
     }
-
-    for browser in ["google-chrome-stable", "google-chrome", "chromium"] {
-        let launched = Proc::new(browser)
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                &format!("--user-data-dir={profile}"),
-                "--class=tail-dashboard",
-                &format!("--app={url}"),
-                "--window-size=1240,820",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if launched.is_ok() {
-            return Ok(());
-        }
-    }
-
-    Proc::new("xdg-open")
-        .arg(&url)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("无法打开仪表盘 {url}"))?;
+        .context("启动原生 Wayland 仪表盘失败")?;
     Ok(())
 }
 
@@ -349,6 +321,16 @@ fn run(args: Args) -> Result<()> {
         Command::Tui { date, refresh } => {
             let client = api::Client::new(&args.server, &args.host)?;
             tui::run(client, date, refresh)
+        }
+        Command::Gui {
+            magpie_host,
+            snapshot,
+        } => {
+            if let Some(path) = snapshot {
+                gui::render_snapshot_png(&args.server, &args.host, magpie_host, &path)
+            } else {
+                gui::run(args.server, args.host, magpie_host)
+            }
         }
         Command::Status { json } => {
             let client = api::Client::new(&args.server, &args.host)?;
@@ -363,7 +345,9 @@ fn run(args: Args) -> Result<()> {
             host: args.host,
             magpie: magpie::MagpieConfig::from_env_or_default(magpie_host),
         }),
-        Command::Open { listen } => open_dashboard(&listen, &args.server, &args.host),
+        Command::Open { magpie_host } => {
+            open_dashboard(&args.server, &args.host, magpie_host.as_deref())
+        }
         Command::Update { check, tag } => update::run(check, tag.as_deref()),
     }
 }

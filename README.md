@@ -1,9 +1,8 @@
 # tailctl（TaiL v2）
 
-> niri 桌面的时间记录：事件驱动采集器 + ActivityWatch 存储 + Rust-WASM 现代仪表盘（Tai 风格）+ Noctalia 顶部状态栏绿松石入口。
+> niri 桌面的时间记录：事件驱动采集器 + ActivityWatch 存储 + 纯 Rust 原生 Wayland 桌面仪表盘（零浏览器、零 Electron）+ Noctalia 顶部状态栏绿松石入口 + GitHub Releases 自更新。
 
-内置零依赖本地 HTTP 服务与 Rust 编译的 WebAssembly 图表引擎（`src/web/charts.rs` → `charts.wasm`），展示每日使用时长、应用排行与原生图标、网页站点/页面记录、每日时间轨迹，以及 `j1900` 上 Magpie 的今日与 7 日 Token 用量；同时保留终端看板 `tailctl tui`。
-
+原生 GUI 直接基于 `wayland-client` + `tiny-skia` + `fontdue` + `resvg` 自绘（无外部 C GUI 依赖，动态库仅 libc/libm/libgcc_s），支持 24 小时活跃图、分类环形图、应用排行与原生图标、网页站点/页面记录、每日时间轨迹，以及 `j1900` Magpie Token 用量分析；同时保留可选本地 Web 服务（`tailctl serve`）与终端看板（`tailctl tui`）。
 ## 架构
 
 ```mermaid
@@ -74,13 +73,13 @@ inputs.tailctl = {
 ## 使用
 
 ```
-tailctl open              # 一键打开或聚焦现代仪表盘窗口（自动拉起服务）
-tailctl serve             # 启动本地 Web 仪表盘服务（默认 127.0.0.1:5678）
+tailctl open              # 一键打开或聚焦纯 Rust 原生 Wayland 仪表盘（零浏览器）
+tailctl gui               # 前台启动原生 Wayland 仪表盘
 tailctl update            # 从 GitHub Releases 更新到 ~/.local/bin/tailctl（不依赖 Nix 重建）
 tailctl update --check    # 仅检查最新版本
 tailctl status --json     # JSON 摘要（含今日活跃时长、Top 应用、Magpie Token）
+tailctl serve             # 可选：启动本地 Web/HTTP API 服务（127.0.0.1:5678）
 tailctl tui               # 终端看板（默认今天）
-tailctl --date 2026-11-30 # 指定日期
 tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
 ```
 

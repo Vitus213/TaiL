@@ -1,6 +1,6 @@
 [package]
 name = "tail-terminal"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Event-driven niri time tracking and an ActivityWatch terminal dashboard"
@@ -13,11 +13,15 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crossterm = "0.28"
+fontdue = "0.9"
 libc = "0.2"
+png = "0.17"
 ratatui = "0.29"
+resvg = { version = "0.44", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
+tiny-skia = "0.11"
 ureq = { version = "3", default-features = false, features = ["json"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
