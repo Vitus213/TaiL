@@ -1,6 +1,8 @@
-//! Self-updater: fetches the latest `tailctl` release binary from GitHub Releases
-//! (`Vitus213/TaiL`) and atomically installs it to `~/.local/bin/tailctl` (plus a
-//! `tail` symlink if not shadowed), without requiring a Nix rebuild.
+//! Self-updater: resolves the latest `tailctl` tag from GitHub Releases
+//! via HTTP redirect (`https://github.com/Vitus213/TaiL/releases/latest`, avoiding
+//! GitHub REST API rate limits), downloads the release binary + `.sha256`,
+//! verifies SHA256 and `--version`, atomically installs to `~/.local/bin/tailctl`,
+//! and restarts `tailctl serve`.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,22 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
 const REPO: &str = "Vitus213/TaiL";
-const RELEASE_API: &str = "https://api.github.com/repos/Vitus213/TaiL/releases/latest";
-
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
 
 fn asset_name_for_host() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -43,20 +31,47 @@ fn install_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/bin"))
 }
 
+fn resolve_latest_tag() -> Result<String> {
+    // Follow the public releases/latest redirect -> .../releases/tag/vX.Y.Z
+    // (does not consume GitHub REST API rate limit).
+    let latest_url = format!("https://github.com/{REPO}/releases/latest");
+    let out = Command::new("curl")
+        .args([
+            "-fsSLI",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            "-H",
+            "User-Agent: tailctl-updater",
+            &latest_url,
+        ])
+        .output()
+        .context("执行 curl 解析最新 tag 失败")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("解析最新版本失败: {}", err.trim());
+    }
+    let effective = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let tag = effective
+        .rsplit_once("/tag/")
+        .map(|(_, t)| t.trim_end_matches('/').to_owned())
+        .filter(|t| !t.is_empty())
+        .with_context(|| format!("无法从跳转 URL 解析 tag: {effective}"))?;
+    Ok(tag)
+}
+
 pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let asset_name = asset_name_for_host()?;
-    let url = match target_tag {
-        Some(tag) => format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}"),
-        None => RELEASE_API.to_owned(),
+    let tag = match target_tag {
+        Some(t) => t.to_owned(),
+        None => resolve_latest_tag()?,
     };
-
-    let release: GhRelease =
-        fetch_json(&url).with_context(|| format!("获取 GitHub Release 失败 ({url})"))?;
-    let latest_ver = release.tag_name.trim_start_matches('v');
+    let latest_ver = tag.trim_start_matches('v');
 
     println!("current  v{current}");
-    println!("latest   {}", release.tag_name);
+    println!("latest   {tag}");
 
     if check_only {
         if latest_ver == current {
@@ -67,22 +82,20 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
-    let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
-        bail!("Release {} 中未找到资产 `{asset_name}`", release.tag_name);
-    };
+    let base_url = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let bin_url = format!("{base_url}/{asset_name}");
+    let sha_url = format!("{base_url}/{asset_name}.sha256");
 
     let dir = install_dir()?;
     fs::create_dir_all(&dir).with_context(|| format!("创建安装目录 {} 失败", dir.display()))?;
     let dest = dir.join("tailctl");
     let tmp = dir.join(format!(".tailctl.download.{}", std::process::id()));
 
-    eprintln!("downloading {} ...", asset.browser_download_url);
-    download_file(&asset.browser_download_url, &tmp)?;
+    eprintln!("downloading {bin_url} ...");
+    download_file(&bin_url, &tmp)?;
 
-    // Optional sha256 check if `<asset>.sha256` is present in the release.
-    let sha_name = format!("{asset_name}.sha256");
-    if let Some(sha_asset) = release.assets.iter().find(|a| a.name == sha_name) {
-        let expected_raw = fetch_text(&sha_asset.browser_download_url)?;
+    // Verify SHA256 if `.sha256` asset is available.
+    if let Ok(expected_raw) = fetch_text(&sha_url) {
         let expected = expected_raw
             .split_whitespace()
             .next()
@@ -100,7 +113,6 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
 
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
 
-    // Smoke-verify downloaded binary before atomic swap.
     let ver_out = Command::new(&tmp)
         .arg("--version")
         .output()
@@ -115,27 +127,13 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
     let installed_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
     println!("installed {} -> {}", installed_ver, dest.display());
 
-    // Restart local `tailctl serve` if currently running so the new UI/API takes effect immediately.
     restart_local_web(&dest);
     Ok(())
 }
 
-fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
-    let text = fetch_text(url)?;
-    serde_json::from_str(&text).with_context(|| format!("解析 JSON 失败: {url}"))
-}
-
 fn fetch_text(url: &str) -> Result<String> {
-    // Use curl so system TLS/CA/proxy settings work reliably across NixOS and standard Linux.
     let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "-H",
-            "User-Agent: tailctl-updater",
-            "-H",
-            "Accept: application/vnd.github+json",
-            url,
-        ])
+        .args(["-fsSL", "-H", "User-Agent: tailctl-updater", url])
         .output()
         .context("执行 curl 失败")?;
     if !out.status.success() {
@@ -183,7 +181,6 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn restart_local_web(bin: &Path) {
-    // Stop any existing `tailctl serve` and spawn the updated binary cleanly.
     let _ = Command::new("pkill")
         .args(["-f", "tailctl serve"])
         .stdout(Stdio::null())
