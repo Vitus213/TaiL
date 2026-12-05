@@ -133,7 +133,7 @@ struct GuiApp {
 pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<()> {
     let mut window = WaylandWindow::open("TaiL", "tail-dashboard", 1220, 800)?;
     let (w, h) = window.size();
-    let mut canvas = Canvas::new(w, h);
+    let mut canvas = Canvas::new_scaled(w, h, window.scale());
 
     let (req_tx, req_rx) = mpsc::channel::<LoadReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<LoadResp>();
@@ -253,8 +253,12 @@ pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<
         for ev in events {
             match ev {
                 InputEvent::Close => running = false,
-                InputEvent::Resize { width, height } => {
-                    canvas.resize(width, height);
+                InputEvent::Resize {
+                    width,
+                    height,
+                    scale,
+                } => {
+                    canvas.resize_scaled(width, height, scale);
                     dirty = true;
                 }
                 InputEvent::PointerMove { x, y } => {
@@ -865,7 +869,8 @@ impl GuiApp {
                 let pill = Rect::new(pill_x, cy - 18.0, max_pill_w, 36.0);
                 c.fill_rrect(pill, 18.0, rgba(148, 163, 184, 14));
                 c.stroke_rrect(pill, 18.0, 1.0, border());
-                if let Some(pm) = self.icons.get_pixmap(&app_id, 22) {
+                let ico_px = (22.0 * c.scale).round().max(16.0) as u32;
+                if let Some(pm) = self.icons.get_pixmap(&app_id, ico_px) {
                     c.draw_pixmap(pm, pill.x + 8.0, pill.y + 7.0);
                 } else {
                     c.fill_circle(pill.x + 19.0, cy, 8.0, turq_soft());
@@ -1659,7 +1664,8 @@ impl GuiApp {
             );
 
             let ix = rr.x + 102.0;
-            if let Some(pm) = self.icons.get_pixmap(&b.app, 30) {
+            let ico_px = (30.0 * c.scale).round().max(16.0) as u32;
+            if let Some(pm) = self.icons.get_pixmap(&b.app, ico_px) {
                 c.draw_pixmap(pm, ix, rr.y + 12.0);
             } else {
                 c.fill_rrect(Rect::new(ix, rr.y + 12.0, 30.0, 30.0), 9.0, turq_soft());
@@ -1935,7 +1941,8 @@ impl GuiApp {
 
             let ico_box = Rect::new(rr.x + 8.0, rr.y + 6.0, 34.0, 34.0);
             c.fill_rrect(ico_box, 10.0, rgba(255, 255, 255, 14));
-            if let Some(pm) = self.icons.get_pixmap(&a.app, 24) {
+            let ico_px = (24.0 * c.scale).round().max(16.0) as u32;
+            if let Some(pm) = self.icons.get_pixmap(&a.app, ico_px) {
                 c.draw_pixmap(pm, ico_box.x + 5.0, ico_box.y + 5.0);
             } else {
                 let ch = a
@@ -2258,12 +2265,14 @@ mod tests {
 
     /// Counts pixels whose RGB differs from pure background inside a region.
     fn count_bright_text_pixels(canvas: &Canvas, rect: Rect) -> usize {
-        let w = canvas.width as usize;
+        let w = canvas.phys_width() as usize;
+        let h = canvas.phys_height() as usize;
+        let s = canvas.scale;
         let data = canvas.pixmap.data();
-        let x0 = (rect.x.max(0.0) as usize).min(w);
-        let x1 = ((rect.x + rect.w).max(0.0) as usize).min(w);
-        let y0 = (rect.y.max(0.0) as usize).min(canvas.height as usize);
-        let y1 = ((rect.y + rect.h).max(0.0) as usize).min(canvas.height as usize);
+        let x0 = ((rect.x * s).max(0.0) as usize).min(w);
+        let x1 = (((rect.x + rect.w) * s).max(0.0) as usize).min(w);
+        let y0 = ((rect.y * s).max(0.0) as usize).min(h);
+        let y1 = (((rect.y + rect.h) * s).max(0.0) as usize).min(h);
         let mut count = 0;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -2361,5 +2370,25 @@ mod tests {
                 "view {view:?} rendered too few text pixels ({stage_ink}); text may be invisible"
             );
         }
+    }
+
+    #[test]
+    fn hidpi_fractional_scale_renders_at_physical_resolution() {
+        let mut fonts = FontEngine::load_system();
+        let mut c1 = Canvas::new_scaled(320, 80, 1.0);
+        let mut c2 = Canvas::new_scaled(320, 80, 1.25);
+        assert_eq!((c2.phys_width(), c2.phys_height()), (400, 100));
+
+        c1.pixmap.fill(canvas::bg_base());
+        c2.pixmap.fill(canvas::bg_base());
+        c1.draw_text(&mut fonts, "TaiL · 2h 08m", 12.0, 20.0, 18.0, true, fg());
+        c2.draw_text(&mut fonts, "TaiL · 2h 08m", 12.0, 20.0, 18.0, true, fg());
+
+        let ink_1x = count_bright_text_pixels(&c1, Rect::new(0.0, 0.0, 320.0, 80.0));
+        let ink_125x = count_bright_text_pixels(&c2, Rect::new(0.0, 0.0, 320.0, 80.0));
+        assert!(
+            ink_125x > ink_1x,
+            "1.25x HiDPI physical buffer should contain more crisp glyph pixels ({ink_125x} <= {ink_1x})"
+        );
     }
 }

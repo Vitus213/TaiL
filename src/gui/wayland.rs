@@ -15,6 +15,10 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -28,7 +32,7 @@ pub enum InputEvent {
     PointerDown { x: f32, y: f32, button: u32 },
     Scroll { dy: f32 },
     Key { keycode: u32 },
-    Resize { width: u32, height: u32 },
+    Resize { width: u32, height: u32, scale: f32 },
     Close,
 }
 
@@ -130,6 +134,8 @@ struct WaylandState {
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    fractional_scale_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -138,12 +144,15 @@ struct WaylandState {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     _decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    _fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    viewport: Option<wp_viewport::WpViewport>,
 
     configured: bool,
     frame_ready: bool,
     closed: bool,
     width: u32,
     height: u32,
+    scale: f32,
     pointer_x: f32,
     pointer_y: f32,
     events: Vec<InputEvent>,
@@ -168,6 +177,8 @@ impl WaylandWindow {
             shm: None,
             wm_base: None,
             decoration_mgr: None,
+            fractional_scale_mgr: None,
+            viewporter: None,
             seat: None,
             pointer: None,
             keyboard: None,
@@ -175,11 +186,14 @@ impl WaylandWindow {
             xdg_surface: None,
             toplevel: None,
             _decoration: None,
+            _fractional_scale: None,
+            viewport: None,
             configured: false,
             frame_ready: true,
             closed: false,
             width,
             height,
+            scale: 1.0,
             pointer_x: -1.0,
             pointer_y: -1.0,
             events: Vec::new(),
@@ -207,6 +221,12 @@ impl WaylandWindow {
             .context("Wayland 合成器未提供 xdg_wm_base")?;
 
         let surface = compositor.create_surface(&qh, ());
+        if let Some(mgr) = state.fractional_scale_mgr.as_ref() {
+            state._fractional_scale = Some(mgr.get_fractional_scale(&surface, &qh, ()));
+        }
+        if let Some(vp) = state.viewporter.as_ref() {
+            state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+        }
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         toplevel.set_title(title.to_owned());
@@ -238,6 +258,10 @@ impl WaylandWindow {
 
     pub fn size(&self) -> (u32, u32) {
         (self.state.width, self.state.height)
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.state.scale
     }
 
     pub fn is_closed(&self) -> bool {
@@ -280,18 +304,25 @@ impl WaylandWindow {
         };
         let qh = self.queue.handle();
 
+        let phys_w = canvas.phys_width();
+        let phys_h = canvas.phys_height();
         let need_alloc = match &self.shm_buf {
-            Some(buf) => buf.width != canvas.width || buf.height != canvas.height,
+            Some(buf) => buf.width != phys_w || buf.height != phys_h,
             None => true,
         };
         if need_alloc {
-            self.shm_buf = Some(ShmBuffer::create(shm, &qh, canvas.width, canvas.height)?);
+            self.shm_buf = Some(ShmBuffer::create(shm, &qh, phys_w, phys_h)?);
         }
 
         if let Some(buf) = self.shm_buf.as_mut() {
             canvas.blit_to_argb8888(buf.bytes_mut());
+            if let Some(vp) = self.state.viewport.as_ref() {
+                vp.set_destination(canvas.logical_width as i32, canvas.logical_height as i32);
+            } else {
+                surface.set_buffer_scale(canvas.scale.round().max(1.0) as i32);
+            }
             surface.attach(Some(&buf.buffer), 0, 0);
-            surface.damage_buffer(0, 0, canvas.width as i32, canvas.height as i32);
+            surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
             if request_next_frame {
                 self.state.frame_ready = false;
                 surface.frame(&qh, ());
@@ -302,7 +333,6 @@ impl WaylandWindow {
         Ok(())
     }
 }
-
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -330,6 +360,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_seat" => {
                     state.seat = Some(registry.bind(name, version.min(5), qh, ()));
@@ -466,6 +502,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
                         state.events.push(InputEvent::Resize {
                             width: w,
                             height: h,
+                            scale: state.scale,
                         });
                     }
                 }
@@ -496,6 +533,65 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Way
         _: &mut Self,
         _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
         _: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let next = (scale as f32 / 120.0).clamp(1.0, 4.0);
+            if (next - state.scale).abs() > 0.001 {
+                state.scale = next;
+                state.events.push(InputEvent::Resize {
+                    width: state.width,
+                    height: state.height,
+                    scale: next,
+                });
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewporter::WpViewporter,
+        _: wp_viewporter::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewport::WpViewport,
+        _: wp_viewport::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,

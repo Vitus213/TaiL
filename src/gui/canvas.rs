@@ -222,24 +222,16 @@ impl FontEngine {
                 let w = bounds.width().ceil().max(0.0) as usize;
                 let h = bounds.height().ceil().max(0.0) as usize;
                 let mut bitmap = vec![0u8; w * h];
+                // Slight stem-darkening gamma for crisp light-on-dark typography without horizontal blur
+                let gamma = if bold { 0.72_f32 } else { 0.88_f32 };
                 outlined.draw(|gx, gy, cov| {
                     let idx = (gy as usize) * w + (gx as usize);
                     if let Some(slot) = bitmap.get_mut(idx) {
-                        let v = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let c = cov.clamp(0.0, 1.0).powf(gamma);
+                        let v = (c * 255.0).round() as u8;
                         *slot = (*slot).max(v);
                     }
                 });
-                // Synthetic crisp semi-bold dilation when bold requested on a single-weight font.
-                if bold && w > 1 && h > 0 {
-                    let orig = bitmap.clone();
-                    for row in 0..h {
-                        for col in 1..w {
-                            let cur = orig[row * w + col] as u16;
-                            let prev = orig[row * w + col - 1] as u16;
-                            bitmap[row * w + col] = (cur + prev / 3).min(255) as u8;
-                        }
-                    }
-                }
                 CachedGlyph {
                     width: w,
                     height: h,
@@ -442,40 +434,76 @@ fn decode_icon(data: &IconData, size: u32) -> Option<Pixmap> {
 
 pub struct Canvas {
     pub pixmap: Pixmap,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale: f32,
+    /// Compatibility aliases for logical dimensions.
     pub width: u32,
     pub height: u32,
 }
 
 impl Canvas {
-    pub fn new(width: u32, height: u32) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
+    pub fn new(logical_width: u32, logical_height: u32) -> Self {
+        Self::new_scaled(logical_width, logical_height, 1.0)
+    }
+
+    pub fn new_scaled(logical_width: u32, logical_height: u32, scale: f32) -> Self {
+        let lw = logical_width.max(1);
+        let lh = logical_height.max(1);
+        let s = scale.clamp(1.0, 4.0);
+        let pw = ((lw as f32 * s).round() as u32).max(1);
+        let ph = ((lh as f32 * s).round() as u32).max(1);
         Self {
-            pixmap: Pixmap::new(w, h).expect("allocate pixmap"),
-            width: w,
-            height: h,
+            pixmap: Pixmap::new(pw, ph).expect("allocate pixmap"),
+            logical_width: lw,
+            logical_height: lh,
+            scale: s,
+            width: lw,
+            height: lh,
         }
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        if self.width != w || self.height != h {
-            self.pixmap = Pixmap::new(w, h).expect("resize pixmap");
-            self.width = w;
-            self.height = h;
+    pub fn phys_width(&self) -> u32 {
+        self.pixmap.width()
+    }
+
+    pub fn phys_height(&self) -> u32 {
+        self.pixmap.height()
+    }
+
+    fn xf(&self) -> Transform {
+        Transform::from_scale(self.scale, self.scale)
+    }
+
+    pub fn resize_scaled(&mut self, logical_width: u32, logical_height: u32, scale: f32) {
+        let lw = logical_width.max(1);
+        let lh = logical_height.max(1);
+        let s = scale.clamp(1.0, 4.0);
+        let pw = ((lw as f32 * s).round() as u32).max(1);
+        let ph = ((lh as f32 * s).round() as u32).max(1);
+        if self.pixmap.width() != pw || self.pixmap.height() != ph || (self.scale - s).abs() > 0.001
+        {
+            self.pixmap = Pixmap::new(pw, ph).expect("resize pixmap");
         }
+        self.logical_width = lw;
+        self.logical_height = lh;
+        self.width = lw;
+        self.height = lh;
+        self.scale = s;
     }
 
     pub fn clear_background(&mut self) {
         self.pixmap.fill(bg_base());
+        let lw = self.logical_width as f32;
+        let lh = self.logical_height as f32;
+        let xf = self.xf();
         // Ambient turquoise glow top-left
         let mut paint = Paint::default();
         paint.anti_alias = true;
         if let Some(shader) = RadialGradient::new(
-            Point::from_xy(self.width as f32 * 0.14, self.height as f32 * 0.08),
-            Point::from_xy(self.width as f32 * 0.14, self.height as f32 * 0.08),
-            self.width as f32 * 0.48,
+            Point::from_xy(lw * 0.14, lh * 0.08),
+            Point::from_xy(lw * 0.14, lh * 0.08),
+            lw * 0.48,
             vec![
                 GradientStop::new(0.0, rgba(45, 212, 191, 30)),
                 GradientStop::new(1.0, rgba(45, 212, 191, 0)),
@@ -484,18 +512,15 @@ impl Canvas {
             Transform::identity(),
         ) {
             paint.shader = shader;
-            if let Some(r) =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, self.width as f32, self.height as f32)
-            {
-                self.pixmap
-                    .fill_rect(r, &paint, Transform::identity(), None);
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, lw, lh) {
+                self.pixmap.fill_rect(r, &paint, xf, None);
             }
         }
         // Subtle cyan glow top-right
         if let Some(shader) = RadialGradient::new(
-            Point::from_xy(self.width as f32 * 0.86, self.height as f32 * 0.16),
-            Point::from_xy(self.width as f32 * 0.86, self.height as f32 * 0.16),
-            self.width as f32 * 0.42,
+            Point::from_xy(lw * 0.86, lh * 0.16),
+            Point::from_xy(lw * 0.86, lh * 0.16),
+            lw * 0.42,
             vec![
                 GradientStop::new(0.0, rgba(56, 189, 248, 22)),
                 GradientStop::new(1.0, rgba(56, 189, 248, 0)),
@@ -504,11 +529,8 @@ impl Canvas {
             Transform::identity(),
         ) {
             paint.shader = shader;
-            if let Some(r) =
-                tiny_skia::Rect::from_xywh(0.0, 0.0, self.width as f32, self.height as f32)
-            {
-                self.pixmap
-                    .fill_rect(r, &paint, Transform::identity(), None);
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, lw, lh) {
+                self.pixmap.fill_rect(r, &paint, xf, None);
             }
         }
     }
@@ -520,13 +542,8 @@ impl Canvas {
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, self.xf(), None);
     }
 
     pub fn fill_rrect_vgrad(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
@@ -546,13 +563,8 @@ impl Canvas {
         } else {
             paint.set_color(top);
         }
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, self.xf(), None);
     }
 
     pub fn fill_rrect_hgrad(&mut self, rect: Rect, radius: f32, left: Color, right: Color) {
@@ -572,13 +584,8 @@ impl Canvas {
         } else {
             paint.set_color(left);
         }
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, self.xf(), None);
     }
 
     pub fn stroke_rrect(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
@@ -595,7 +602,7 @@ impl Canvas {
             ..Stroke::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
     pub fn draw_card(&mut self, rect: Rect, radius: f32, hovered: bool) {
@@ -621,13 +628,8 @@ impl Canvas {
         let mut paint = Paint::default();
         paint.set_color(color);
         paint.anti_alias = true;
-        self.pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, self.xf(), None);
     }
 
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: Color) {
@@ -643,7 +645,7 @@ impl Canvas {
             ..Stroke::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
     pub fn stroke_arc(
@@ -683,7 +685,7 @@ impl Canvas {
             ..Stroke::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
     pub fn stroke_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
@@ -700,7 +702,7 @@ impl Canvas {
             ..Stroke::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
     pub fn draw_polyline(&mut self, pts: &[(f32, f32)], width: f32, color: Color) {
@@ -723,13 +725,15 @@ impl Canvas {
             ..Stroke::default()
         };
         self.pixmap
-            .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
     pub fn draw_pixmap(&mut self, pixmap: &Pixmap, x: f32, y: f32) {
+        let px_x = (x * self.scale).round() as i32;
+        let px_y = (y * self.scale).round() as i32;
         self.pixmap.draw_pixmap(
-            x.round() as i32,
-            y.round() as i32,
+            px_x,
+            px_y,
             pixmap.as_ref(),
             &PixmapPaint::default(),
             Transform::identity(),
@@ -751,13 +755,15 @@ impl Canvas {
         let cg = (color.green() * 255.0) as u32;
         let cb = (color.blue() * 255.0) as u32;
         let ca = (color.alpha() * 255.0) as u32;
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let baseline = y + px * 0.82;
-        let mut cursor_x = x;
+        let w = self.pixmap.width() as i32;
+        let h = self.pixmap.height() as i32;
+        let s = self.scale;
+        let phys_px = px * s;
+        let baseline = (y + px * 0.82) * s;
+        let mut cursor_x = x * s;
 
         for ch in text.chars() {
-            let Some(g) = fonts.rasterize(ch, px, bold) else {
+            let Some(g) = fonts.rasterize(ch, phys_px, bold) else {
                 continue;
             };
             let gx = (cursor_x + g.xmin as f32).round() as i32;
@@ -905,7 +911,7 @@ impl Canvas {
                 ..Stroke::default()
             };
             self.pixmap
-                .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                .stroke_path(&path, &paint, &stroke, self.xf(), None);
         }
     }
 
