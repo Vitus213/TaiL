@@ -230,8 +230,26 @@ fn status(client: &api::Client, json_output: bool) -> Result<()> {
     let today = chrono::Local::now().date_naive();
     let snap = client.snapshot(today)?;
     if json_output {
+        let icons = icons::IconResolver::new();
         let magpie = magpie::MagpieClient::new(magpie::MagpieConfig::from_env_or_default(None));
         let tokens = magpie.summary(today, false);
+        let top_apps: Vec<serde_json::Value> = snap
+            .apps
+            .iter()
+            .take(6)
+            .map(|a| {
+                let meta = icons.resolve_meta(&a.app);
+                serde_json::json!({
+                    "app": a.app,
+                    "name": meta.display_name,
+                    "seconds": a.seconds,
+                })
+            })
+            .collect();
+        let top_name = snap
+            .apps
+            .first()
+            .map(|a| icons.resolve_meta(&a.app).display_name);
         let payload = serde_json::json!({
             "date": snap.date,
             "status": snap.status,
@@ -240,8 +258,9 @@ fn status(client: &api::Client, json_output: bool) -> Result<()> {
             "idle_seconds": snap.idle_seconds,
             "current_app": snap.current_app,
             "current_title": snap.current_title,
-            "top_app": snap.apps.first().map(|a| &a.app),
+            "top_app": top_name,
             "top_app_seconds": snap.apps.first().map(|a| a.seconds).unwrap_or(0.0),
+            "top_apps": top_apps,
             "tokens_today": tokens.total_tokens,
             "tokens_text": model::format_tokens(tokens.total_tokens),
             "tokens_available": tokens.available,

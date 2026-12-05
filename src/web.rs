@@ -81,6 +81,13 @@ struct TimelinePayload {
 }
 
 #[derive(Serialize)]
+struct BarTopApp {
+    app: String,
+    name: String,
+    seconds: f64,
+}
+
+#[derive(Serialize)]
 struct BarSummaryPayload {
     date: String,
     status: String,
@@ -90,6 +97,7 @@ struct BarSummaryPayload {
     current_name: Option<String>,
     top_app: Option<String>,
     top_app_seconds: f64,
+    top_apps: Vec<BarTopApp>,
     tokens_today: u64,
     tokens_available: bool,
     requests_today: u64,
@@ -391,15 +399,19 @@ fn build_bar_summary(state: &AppState, date: NaiveDate) -> Result<BarSummaryPayl
         .current_app
         .as_deref()
         .map(|id| state.icons.resolve_meta(id).display_name);
-    let (top_app, top_app_seconds) = snapshot
+    let top_apps: Vec<BarTopApp> = snapshot
         .apps
-        .first()
-        .map(|a| {
-            (
-                Some(state.icons.resolve_meta(&a.app).display_name),
-                a.seconds,
-            )
+        .iter()
+        .take(6)
+        .map(|a| BarTopApp {
+            app: a.app.clone(),
+            name: state.icons.resolve_meta(&a.app).display_name,
+            seconds: a.seconds,
         })
+        .collect();
+    let (top_app, top_app_seconds) = top_apps
+        .first()
+        .map(|a| (Some(a.name.clone()), a.seconds))
         .unwrap_or((None, 0.0));
 
     Ok(BarSummaryPayload {
@@ -411,6 +423,7 @@ fn build_bar_summary(state: &AppState, date: NaiveDate) -> Result<BarSummaryPayl
         current_name,
         top_app,
         top_app_seconds,
+        top_apps,
         tokens_today: tokens.total_tokens,
         tokens_available: tokens.available,
         requests_today: tokens.requests,
