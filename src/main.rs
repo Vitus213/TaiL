@@ -22,13 +22,13 @@ tailctl — niri 时间记录与原生 Rust Wayland 桌面仪表盘
 用法：
   tailctl open [--magpie-host HOST]                        一键打开或聚焦原生桌面仪表盘（零浏览器）
   tailctl gui [--magpie-host HOST] [--snapshot PATH]       前台运行原生 Wayland 桌面仪表盘
+  tailctl donut --out PATH [--size N]                      生成今日应用占比环形图 PNG（2x HiDPI）
   tailctl update [--check] [--tag vX.Y.Z]                  从 GitHub Releases 更新到 ~/.local/bin/tailctl
   tailctl serve [--listen HOST:PORT] [--magpie-host HOST]  可选：启动本地 Web/HTTP API 服务
   tailctl [tui] [--date YYYY-MM-DD] [--refresh 秒]         终端看板（默认今天）
   tailctl watch [--idle 秒]                                后台采集器（需 niri 会话）
   tailctl status [--json]                                  一次性摘要（支持 JSON 输出）
   tailctl --help | --version
-
 全局选项：
   --server URL   ActivityWatch 服务地址（默认 http://127.0.0.1:5600）
   --host NAME    bucket 主机名（默认本机 hostname）";
@@ -60,6 +60,10 @@ enum Command {
         check: bool,
         tag: Option<String>,
     },
+    Donut {
+        out: String,
+        size: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -84,6 +88,8 @@ impl Args {
         let mut check = false;
         let mut tag = None;
         let mut snapshot = None;
+        let mut out = None;
+        let mut size = None;
 
         while let Some((token, tail)) = rest.split_first() {
             rest = tail;
@@ -119,7 +125,12 @@ impl Args {
                 "--check" => check = true,
                 "--tag" => tag = Some(take_value(&mut rest, token)?),
                 "--snapshot" => snapshot = Some(take_value(&mut rest, token)?),
-                "tui" | "gui" | "watch" | "status" | "serve" | "open" | "update"
+                "--out" => out = Some(take_value(&mut rest, token)?),
+                "--size" => {
+                    size =
+                        Some(parse_num::<NonZeroU32>(&take_value(&mut rest, token)?, token)?.get())
+                }
+                "tui" | "gui" | "donut" | "watch" | "status" | "serve" | "open" | "update"
                     if command.is_none() =>
                 {
                     command = Some(token.as_str())
@@ -139,55 +150,78 @@ impl Args {
             check,
             tag,
             snapshot,
+            out,
+            size,
         ) {
-            ("tui", date, refresh, None, None, None, false, false, None, None) => Command::Tui {
-                date: date.unwrap_or_else(|| chrono::Local::now().date_naive()),
-                refresh: refresh.unwrap_or(1),
-            },
-            ("tui", _, _, _, _, _, _, _, _, _) => {
-                bail!("`tui` 只接受 `--date` 与 `--refresh`\n\n{USAGE}")
-            }
-            ("gui", None, None, None, None, magpie_host, false, false, None, snapshot) => {
-                Command::Gui {
-                    magpie_host,
-                    snapshot,
+            ("tui", date, refresh, None, None, None, false, false, None, None, None, None) => {
+                Command::Tui {
+                    date: date.unwrap_or_else(|| chrono::Local::now().date_naive()),
+                    refresh: refresh.unwrap_or(1),
                 }
             }
-            ("gui", _, _, _, _, _, _, _, _, _) => {
-                bail!("`gui` 只接受 `--magpie-host` 与 `--snapshot`\n\n{USAGE}")
+            ("tui", ..) => bail!("`tui` 只接受 `--date` 与 `--refresh`\n\n{USAGE}"),
+            (
+                "gui",
+                None,
+                None,
+                None,
+                None,
+                magpie_host,
+                false,
+                false,
+                None,
+                snapshot,
+                None,
+                None,
+            ) => Command::Gui {
+                magpie_host,
+                snapshot,
+            },
+            ("gui", ..) => bail!("`gui` 只接受 `--magpie-host` 与 `--snapshot`\n\n{USAGE}"),
+            ("donut", None, None, None, None, None, false, false, None, None, Some(out), size) => {
+                Command::Donut {
+                    out,
+                    size: size.unwrap_or(160),
+                }
             }
-            ("watch", None, None, Some(idle), None, None, false, false, None, None) => {
+            ("donut", ..) => bail!("`donut` 需要 `--out PATH`，可选 `--size N`\n\n{USAGE}"),
+            ("watch", None, None, Some(idle), None, None, false, false, None, None, None, None) => {
                 Command::Watch { idle }
             }
-            ("watch", None, None, None, None, None, false, false, None, None) => {
+            ("watch", None, None, None, None, None, false, false, None, None, None, None) => {
                 Command::Watch { idle: 180 }
             }
-            ("watch", _, _, _, _, _, _, _, _, _) => bail!("`watch` 只接受 `--idle`\n\n{USAGE}"),
-            ("status", None, None, None, None, None, json, false, None, None) => {
+            ("watch", ..) => bail!("`watch` 只接受 `--idle`\n\n{USAGE}"),
+            ("status", None, None, None, None, None, json, false, None, None, None, None) => {
                 Command::Status { json }
             }
-            ("status", _, _, _, _, _, _, _, _, _) => bail!("`status` 只接受 `--json`\n\n{USAGE}"),
-            ("serve", None, None, None, listen, magpie_host, false, false, None, None) => {
-                Command::Serve {
-                    listen: listen.unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_owned()),
-                    magpie_host,
-                }
-            }
-            ("serve", _, _, _, _, _, _, _, _, _) => {
-                bail!("`serve` 只接受 `--listen` 与 `--magpie-host`\n\n{USAGE}")
-            }
-            ("open", None, None, None, None, magpie_host, false, false, None, None) => {
+            ("status", ..) => bail!("`status` 只接受 `--json`\n\n{USAGE}"),
+            (
+                "serve",
+                None,
+                None,
+                None,
+                listen,
+                magpie_host,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+            ) => Command::Serve {
+                listen: listen.unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_owned()),
+                magpie_host,
+            },
+            ("serve", ..) => bail!("`serve` 只接受 `--listen` 与 `--magpie-host`\n\n{USAGE}"),
+            ("open", None, None, None, None, magpie_host, false, false, None, None, None, None) => {
                 Command::Open { magpie_host }
             }
-            ("open", _, _, _, _, _, _, _, _, _) => {
-                bail!("`open` 只接受 `--magpie-host`\n\n{USAGE}")
-            }
-            ("update", None, None, None, None, None, false, check, tag, None) => {
+            ("open", ..) => bail!("`open` 只接受 `--magpie-host`\n\n{USAGE}"),
+            ("update", None, None, None, None, None, false, check, tag, None, None, None) => {
                 Command::Update { check, tag }
             }
-            ("update", _, _, _, _, _, _, _, _, _) => {
-                bail!("`update` 只接受 `--check` 与 `--tag`\n\n{USAGE}")
-            }
+            ("update", ..) => bail!("`update` 只接受 `--check` 与 `--tag`\n\n{USAGE}"),
             _ => unreachable!("子命令已由模式限定"),
         };
         Ok(Self {
@@ -368,6 +402,7 @@ fn run(args: Args) -> Result<()> {
             open_dashboard(&args.server, &args.host, magpie_host.as_deref())
         }
         Command::Update { check, tag } => update::run(check, tag.as_deref()),
+        Command::Donut { out, size } => gui::render_donut_png(&args.server, &args.host, &out, size),
     }
 }
 

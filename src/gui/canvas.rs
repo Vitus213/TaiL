@@ -41,60 +41,60 @@ pub fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
 
-// TaiL Turquoise & Deep Slate Palette
+// TaiL Soft Nordic-Dusk & Muted Turquoise Palette (low eye strain, balanced luminance)
 pub fn bg_base() -> Color {
-    Color::from_rgba8(10, 16, 25, 255)
+    Color::from_rgba8(16, 21, 29, 255)
 }
 pub fn surface() -> Color {
-    Color::from_rgba8(17, 27, 42, 238)
+    Color::from_rgba8(23, 30, 41, 242)
 }
 pub fn surface_2() -> Color {
-    Color::from_rgba8(23, 36, 56, 245)
+    Color::from_rgba8(30, 39, 53, 248)
 }
 pub fn surface_hover() -> Color {
-    Color::from_rgba8(32, 49, 75, 250)
+    Color::from_rgba8(37, 48, 66, 252)
 }
 pub fn border() -> Color {
-    Color::from_rgba8(148, 163, 184, 28)
+    Color::from_rgba8(148, 168, 190, 26)
 }
 pub fn border_hi() -> Color {
-    Color::from_rgba8(45, 212, 191, 95)
+    Color::from_rgba8(78, 205, 196, 105)
 }
 pub fn fg() -> Color {
-    Color::from_rgba8(237, 244, 251, 255)
+    Color::from_rgba8(232, 238, 246, 255)
 }
 pub fn fg_2() -> Color {
-    Color::from_rgba8(148, 167, 190, 255)
+    Color::from_rgba8(155, 170, 189, 255)
 }
 pub fn fg_3() -> Color {
-    Color::from_rgba8(100, 118, 141, 255)
+    Color::from_rgba8(108, 123, 143, 255)
 }
 pub fn turq() -> Color {
-    Color::from_rgba8(45, 212, 191, 255)
+    Color::from_rgba8(78, 205, 196, 255)
 }
 pub fn turq_bright() -> Color {
-    Color::from_rgba8(94, 234, 212, 255)
+    Color::from_rgba8(129, 230, 217, 255)
 }
 pub fn turq_deep() -> Color {
-    Color::from_rgba8(13, 148, 136, 255)
+    Color::from_rgba8(44, 145, 139, 255)
 }
 pub fn turq_soft() -> Color {
-    Color::from_rgba8(45, 212, 191, 38)
+    Color::from_rgba8(78, 205, 196, 34)
 }
 pub fn cyan() -> Color {
-    Color::from_rgba8(56, 189, 248, 255)
+    Color::from_rgba8(103, 184, 227, 255)
 }
 pub fn indigo() -> Color {
-    Color::from_rgba8(129, 140, 248, 255)
+    Color::from_rgba8(154, 152, 235, 255)
 }
 pub fn emerald() -> Color {
-    Color::from_rgba8(52, 211, 153, 255)
+    Color::from_rgba8(104, 207, 165, 255)
 }
 pub fn amber() -> Color {
-    Color::from_rgba8(251, 191, 36, 255)
+    Color::from_rgba8(232, 188, 114, 255)
 }
 pub fn rose() -> Color {
-    Color::from_rgba8(244, 114, 182, 255)
+    Color::from_rgba8(226, 137, 174, 255)
 }
 
 pub fn cat_color(idx: usize) -> Color {
@@ -606,13 +606,22 @@ impl Canvas {
     }
 
     pub fn draw_card(&mut self, rect: Rect, radius: f32, hovered: bool) {
-        // Soft drop shadow
+        // Soft diffused shadow
         self.fill_rrect(
             Rect::new(rect.x, rect.y + 4.0, rect.w, rect.h),
             radius,
-            rgba(2, 6, 15, 70),
+            rgba(5, 9, 16, 62),
         );
         self.fill_rrect(rect, radius, if hovered { surface_2() } else { surface() });
+        // Hairline top sheen for depth
+        self.stroke_line(
+            rect.x + radius,
+            rect.y + 1.0,
+            rect.x + rect.w - radius,
+            rect.y + 1.0,
+            1.0,
+            rgba(220, 238, 255, if hovered { 24 } else { 13 }),
+        );
         self.stroke_rrect(
             rect,
             radius,

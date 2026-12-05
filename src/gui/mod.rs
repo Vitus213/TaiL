@@ -348,9 +348,80 @@ pub fn render_snapshot_png(
         resp_rx,
     };
 
-    let mut canvas = Canvas::new(1220, 800);
+    let mut canvas = Canvas::new_scaled(1220, 800, 1.25);
     app.render(&mut canvas);
     canvas.pixmap.save_png(out_path)?;
+    Ok(())
+}
+
+/// Renders a crisp 2x HiDPI transparent donut/pie thumbnail PNG of today's top apps
+/// for the Noctalia popup panel (with total active duration centered inside the ring).
+pub fn render_donut_png(aw_url: &str, host: &str, out_path: &str, size: u32) -> Result<()> {
+    let today = Local::now().date_naive();
+    let client = Client::new(aw_url, host)?;
+    let snap = client.snapshot(today)?;
+    let slices: Vec<f32> = snap.apps.iter().take(6).map(|a| a.seconds as f32).collect();
+    render_donut_slices_png(&slices, snap.active_seconds, out_path, size)
+}
+
+pub fn render_donut_slices_png(
+    slices: &[f32],
+    active_seconds: f64,
+    out_path: &str,
+    size: u32,
+) -> Result<()> {
+    let logical = size.clamp(96, 360);
+    let mut c = Canvas::new_scaled(logical, logical, 2.0);
+    let mut fonts = FontEngine::load_system();
+    let cx = logical as f32 * 0.5;
+    let cy = logical as f32 * 0.5;
+    let ring_w = (logical as f32 * 0.115).clamp(10.0, 20.0);
+    let radius = (logical as f32 * 0.5) - ring_w * 0.65 - 4.0;
+
+    // Track ring
+    c.stroke_circle(cx, cy, radius, ring_w, rgba(148, 168, 190, 32));
+
+    let total: f32 = slices.iter().copied().filter(|v| *v > 0.0).sum();
+    if total > 0.0 {
+        let mut angle = -std::f32::consts::FRAC_PI_2;
+        let gap = if slices.len() > 1 { 0.09 } else { 0.0 };
+        for (i, &v) in slices.iter().take(6).enumerate() {
+            if v <= 0.0 {
+                continue;
+            }
+            let frac = v / total;
+            let sweep = (frac * std::f32::consts::TAU - gap).max(0.03);
+            c.stroke_arc(cx, cy, radius, angle, sweep, ring_w, cat_color(i));
+            angle += frac * std::f32::consts::TAU;
+        }
+    }
+
+    let center_txt = format_duration(active_seconds);
+    let main_px = (logical as f32 * 0.155).clamp(14.0, 24.0);
+    let sub_px = (logical as f32 * 0.085).clamp(10.0, 13.0);
+    c.draw_text_centered(
+        &mut fonts,
+        &center_txt,
+        cx,
+        cy - main_px * 0.78,
+        main_px,
+        true,
+        fg(),
+    );
+    c.draw_text_centered(
+        &mut fonts,
+        "今日活跃",
+        cx,
+        cy + main_px * 0.35,
+        sub_px,
+        false,
+        fg_3(),
+    );
+
+    // Write atomically via temp sibling so Noctalia ui.image never reads a half-written PNG.
+    let tmp = format!("{out_path}.tmp.{}", std::process::id());
+    c.pixmap.save_png(&tmp)?;
+    std::fs::rename(&tmp, out_path)?;
     Ok(())
 }
 
@@ -2390,5 +2461,76 @@ mod tests {
             ink_125x > ink_1x,
             "1.25x HiDPI physical buffer should contain more crisp glyph pixels ({ink_125x} <= {ink_1x})"
         );
+    }
+
+    #[test]
+    fn donut_thumbnail_renders_2x_hidpi_png_with_ring_and_center_text() {
+        let path = format!("/tmp/tailctl-e2e-donut-{}.png", std::process::id());
+        render_donut_slices_png(&[3600.0, 1800.0, 900.0], 6300.0, &path, 136).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            bytes.len() > 2000,
+            "donut PNG unexpectedly small: {}B",
+            bytes.len()
+        );
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        // 2x HiDPI for logical 136px => 272x272 physical pixels
+        assert_eq!((info.width, info.height), (272, 272));
+        let opaque_pixels = buf[..info.buffer_size()]
+            .chunks_exact(4)
+            .filter(|px| px[3] > 200)
+            .count();
+        assert!(
+            opaque_pixels > 5000,
+            "donut ring + center text should have >5000 opaque pixels, got {opaque_pixels}"
+        );
+    }
+
+    #[test]
+    fn hover_and_navigation_hit_boxes_do_not_drift() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (_resp_tx, resp_rx) = mpsc::channel();
+        let mut app = GuiApp {
+            view: View::Overview,
+            date,
+            selected_app: Some("so.stencil.tern".to_owned()),
+            data: Some(sample_data(date)),
+            loading: false,
+            error: None,
+            scroll_y: 0.0,
+            scroll_target: 0.0,
+            pointer_x: -1.0,
+            pointer_y: -1.0,
+            anim_t: 1.0,
+            spin_angle: 0.0,
+            last_tick: Instant::now(),
+            last_refresh: Instant::now(),
+            hits: Vec::new(),
+            tips: Vec::new(),
+            fonts: FontEngine::load_system(),
+            icons: IconCache::new(),
+            req_tx,
+            resp_rx,
+        };
+        let mut canvas = Canvas::new_scaled(1220, 800, 1.25);
+        app.render(&mut canvas);
+        assert!(
+            !app.tips.is_empty(),
+            "Overview should expose interactive hover tips for 24h/7d bars"
+        );
+        // Click second rail button (Apps) at logical (52, 178)
+        let action = app.hit_test(52.0, 178.0);
+        assert!(
+            matches!(action, Some(HitAction::SwitchView(View::Apps))),
+            "rail Apps button hit-box drifted"
+        );
+        app.handle_action(action.unwrap());
+        assert_eq!(app.view, View::Apps);
     }
 }

@@ -50,3 +50,7 @@ jobs:
       - name: Build
         run: |
           nix build .#default --print-build-logs
+
+      - name: E2E Drift-Guard Suite
+        run: |
+          nix develop --command bash scripts/e2e.sh

@@ -19,6 +19,10 @@ wasm:
 test:
     cargo test
 
+
+# 端到端防漂移验证（单元 + 渲染像素 + HiDPI + 饼图 + CLI + Noctalia）
+e2e:
+    bash scripts/e2e.sh
 # 格式化检查
 fmt:
     cargo fmt --check
