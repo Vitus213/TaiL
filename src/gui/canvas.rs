@@ -1,14 +1,14 @@
-//! Self-owned 2D vector canvas built on `tiny-skia` + `fontdue` + `resvg` + `png`.
+//! Self-owned 2D vector canvas built on `tiny-skia` + `ab_glyph` + `resvg` + `png`.
 //!
 //! Renders anti-aliased rounded rectangles, gradients, vector icons, CJK/Latin
-//! text with glyph caching, and decoded desktop app icons directly into a
-//! premultiplied RGBA `Pixmap` that blits cleanly into a Wayland SHM buffer.
+//! text with on-demand glyph caching (low memory, no full-font pre-parsing), and
+//! decoded desktop app icons directly into a premultiplied RGBA `Pixmap`.
 
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
 
-use fontdue::{Font, FontSettings, Metrics};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
     Pixmap, PixmapPaint, Point, RadialGradient, SpreadMode, Stroke, Transform,
@@ -116,41 +116,87 @@ struct GlyphKey {
 }
 
 struct CachedGlyph {
-    metrics: Metrics,
+    width: usize,
+    height: usize,
+    xmin: i32,
+    ymin: i32,
+    advance: f32,
     bitmap: Vec<u8>,
 }
 
 pub struct FontEngine {
-    regular: Option<Font>,
-    bold: Option<Font>,
+    /// Ordered fallback chain: primary CJK+Latin TrueType/OTF font(s), then Latin fallback.
+    fonts: Vec<FontVec>,
     cache: HashMap<GlyphKey, CachedGlyph>,
 }
 
 impl FontEngine {
     pub fn load_system() -> Self {
-        let regular_path = find_font(&[
-            "Noto Sans CJK SC:style=Regular",
-            "Source Han Sans SC:style=Regular",
-            "Maple Mono NF CN:style=Regular",
-            "WenQuanYi Micro Hei",
-            "DejaVu Sans",
-        ]);
+        let mut fonts = Vec::new();
+        let mut seen = Vec::new();
 
-        let regular = regular_path.and_then(|p| load_font_file(&p));
+        // 1. Prefer crisp TrueType CJK+Latin fonts that `ab_glyph` rasterizes with low RSS.
+        let cjk_patterns = [
+            "Maple Mono NF CN:style=Regular:fontformat=TrueType",
+            "LXGW WenKai Screen:fontformat=TrueType",
+            "Noto Sans CJK SC:style=Regular:fontformat=TrueType",
+            "WenQuanYi Micro Hei:fontformat=TrueType",
+            ":lang=zh:fontformat=TrueType",
+        ];
+        for pat in cjk_patterns {
+            if let Some(path) = fc_match_path(pat)
+                && !seen.contains(&path)
+                && let Some(font) = load_and_verify_font(&path, true)
+            {
+                seen.push(path);
+                fonts.push(font);
+                break;
+            }
+        }
+
+        // 2. Always ensure a verified Latin fallback font is available (e.g. DejaVu Sans).
+        let latin_patterns = [
+            "Inter:style=Regular:fontformat=TrueType",
+            "DejaVu Sans:style=Regular:fontformat=TrueType",
+            "Liberation Sans:style=Regular:fontformat=TrueType",
+            ":fontformat=TrueType",
+        ];
+        if fonts.is_empty() {
+            for pat in latin_patterns {
+                if let Some(path) = fc_match_path(pat)
+                    && !seen.contains(&path)
+                    && let Some(font) = load_and_verify_font(&path, false)
+                {
+                    seen.push(path);
+                    fonts.push(font);
+                    break;
+                }
+            }
+        }
+
+        // 3. Static filesystem fallbacks if fontconfig is unavailable.
+        if fonts.is_empty() {
+            for path in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            ] {
+                if let Some(font) = load_and_verify_font(path, false) {
+                    fonts.push(font);
+                    break;
+                }
+            }
+        }
 
         Self {
-            regular,
-            bold: None,
+            fonts,
             cache: HashMap::new(),
         }
     }
 
-    fn font_for(&self, bold: bool) -> Option<&Font> {
-        if bold {
-            self.bold.as_ref().or(self.regular.as_ref())
-        } else {
-            self.regular.as_ref().or(self.bold.as_ref())
-        }
+    #[cfg(test)]
+    pub fn has_fonts(&self) -> bool {
+        !self.fonts.is_empty()
     }
 
     fn rasterize(&mut self, ch: char, px: f32, bold: bool) -> Option<&CachedGlyph> {
@@ -160,9 +206,59 @@ impl FontEngine {
             bold,
         };
         if !self.cache.contains_key(&key) {
-            let font = self.font_for(bold)?;
-            let (metrics, bitmap) = font.rasterize(ch, px);
-            self.cache.insert(key, CachedGlyph { metrics, bitmap });
+            let font = self
+                .fonts
+                .iter()
+                .find(|f| f.glyph_id(ch).0 != 0)
+                .or_else(|| self.fonts.first())?;
+            let scale = PxScale::from(px);
+            let scaled = font.as_scaled(scale);
+            let glyph_id = font.glyph_id(ch);
+            let advance = scaled.h_advance(glyph_id);
+            let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+
+            let cached = if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let w = bounds.width().ceil().max(0.0) as usize;
+                let h = bounds.height().ceil().max(0.0) as usize;
+                let mut bitmap = vec![0u8; w * h];
+                outlined.draw(|gx, gy, cov| {
+                    let idx = (gy as usize) * w + (gx as usize);
+                    if let Some(slot) = bitmap.get_mut(idx) {
+                        let v = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        *slot = (*slot).max(v);
+                    }
+                });
+                // Synthetic crisp semi-bold dilation when bold requested on a single-weight font.
+                if bold && w > 1 && h > 0 {
+                    let orig = bitmap.clone();
+                    for row in 0..h {
+                        for col in 1..w {
+                            let cur = orig[row * w + col] as u16;
+                            let prev = orig[row * w + col - 1] as u16;
+                            bitmap[row * w + col] = (cur + prev / 3).min(255) as u8;
+                        }
+                    }
+                }
+                CachedGlyph {
+                    width: w,
+                    height: h,
+                    xmin: bounds.min.x.floor() as i32,
+                    ymin: bounds.min.y.floor() as i32,
+                    advance,
+                    bitmap,
+                }
+            } else {
+                CachedGlyph {
+                    width: 0,
+                    height: 0,
+                    xmin: 0,
+                    ymin: 0,
+                    advance,
+                    bitmap: Vec::new(),
+                }
+            };
+            self.cache.insert(key, cached);
         }
         self.cache.get(&key)
     }
@@ -171,7 +267,7 @@ impl FontEngine {
         let mut width = 0.0_f32;
         for ch in text.chars() {
             if let Some(g) = self.rasterize(ch, px, bold) {
-                width += g.metrics.advance_width;
+                width += g.advance;
             }
         }
         width
@@ -188,7 +284,7 @@ impl FontEngine {
         for ch in text.chars() {
             let w = self
                 .rasterize(ch, px, bold)
-                .map(|g| g.metrics.advance_width)
+                .map(|g| g.advance)
                 .unwrap_or(0.0);
             if acc + w > budget {
                 break;
@@ -201,40 +297,46 @@ impl FontEngine {
     }
 }
 
-fn find_font(patterns: &[&str]) -> Option<String> {
-    for pat in patterns {
-        if let Ok(out) = Command::new("fc-match")
-            .args(["-f", "%{file}", pat])
-            .output()
-            && out.status.success()
-        {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !path.is_empty() && std::path::Path::new(&path).is_file() {
-                return Some(path);
-            }
-        }
+fn fc_match_path(pattern: &str) -> Option<String> {
+    let out = Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    for fallback in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    ] {
-        if std::path::Path::new(fallback).is_file() {
-            return Some(fallback.to_owned());
-        }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !path.is_empty() && std::path::Path::new(&path).is_file() {
+        Some(path)
+    } else {
+        None
     }
-    None
 }
 
-fn load_font_file(path: &str) -> Option<Font> {
+/// Loads a font file and verifies it actually outlines real glyphs (rejecting
+/// unsupported CFF2/VF collections that would silently render invisible text).
+fn load_and_verify_font(path: &str, require_cjk: bool) -> Option<FontVec> {
     let bytes = fs::read(path).ok()?;
-    let settings = FontSettings {
-        collection_index: 0,
-        scale: 32.0,
-        load_substitutions: false,
-    };
-    Font::from_bytes(bytes, settings).ok()
+    let font = FontVec::try_from_vec(bytes).ok()?;
+    let probe = font
+        .glyph_id('A')
+        .with_scale_and_position(PxScale::from(16.0), ab_glyph::point(0.0, 0.0));
+    if font.outline_glyph(probe).is_none() {
+        return None;
+    }
+    if require_cjk {
+        let cjk_id = font.glyph_id('今');
+        if cjk_id.0 == 0 {
+            return None;
+        }
+        let cjk_probe =
+            cjk_id.with_scale_and_position(PxScale::from(16.0), ab_glyph::point(0.0, 0.0));
+        if font.outline_glyph(cjk_probe).is_none() {
+            return None;
+        }
+    }
+    Some(font)
 }
-
 pub struct IconCache {
     resolver: IconResolver,
     pixmaps: HashMap<(String, u32), Option<Pixmap>>,
@@ -658,10 +760,10 @@ impl Canvas {
             let Some(g) = fonts.rasterize(ch, px, bold) else {
                 continue;
             };
-            let gx = (cursor_x + g.metrics.xmin as f32).round() as i32;
-            let gy = (baseline - g.metrics.height as f32 - g.metrics.ymin as f32).round() as i32;
-            let gw = g.metrics.width as i32;
-            let gh = g.metrics.height as i32;
+            let gx = (cursor_x + g.xmin as f32).round() as i32;
+            let gy = (baseline + g.ymin as f32).round() as i32;
+            let gw = g.width as i32;
+            let gh = g.height as i32;
             let dst = self.pixmap.data_mut();
 
             for row in 0..gh {
@@ -691,7 +793,7 @@ impl Canvas {
                     dst[idx + 3] = (alpha + (dst[idx + 3] as u32 * inv) / 255).min(255) as u8;
                 }
             }
-            cursor_x += g.metrics.advance_width;
+            cursor_x += g.advance;
         }
     }
 

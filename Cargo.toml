@@ -1,6 +1,6 @@
 [package]
 name = "tail-terminal"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Event-driven niri time tracking and an ActivityWatch terminal dashboard"
@@ -10,10 +10,10 @@ name = "tailctl"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crossterm = "0.28"
-fontdue = "0.9"
 libc = "0.2"
 png = "0.17"
 ratatui = "0.29"

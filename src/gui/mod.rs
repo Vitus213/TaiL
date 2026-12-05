@@ -2108,3 +2108,258 @@ fn fmt_epoch_clock(epoch: f64) -> String {
         .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
         .unwrap_or_else(|| "--:--".to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        AppUsage, TokenAgentUsage, TokenDayUsage, TokenModelUsage, WebDomainUsage, WebPageUsage,
+    };
+
+    fn sample_data(date: NaiveDate) -> DashboardData {
+        let mut timeline = [0.0; 24];
+        timeline[9] = 1800.0;
+        timeline[10] = 2700.0;
+        timeline[14] = 3200.0;
+        let mut hourly_tokens = [0u64; 24];
+        hourly_tokens[10] = 420_000;
+        hourly_tokens[14] = 890_000;
+
+        let mut titles = HashMap::new();
+        titles.insert(
+            "so.stencil.tern".to_owned(),
+            vec![TitleUsage {
+                title: "tailctl — Rust GUI".to_owned(),
+                seconds: 2400.0,
+            }],
+        );
+
+        DashboardData {
+            date,
+            snapshot: Snapshot {
+                date: date.to_string(),
+                host: "apollo".to_owned(),
+                active_seconds: 7700.0,
+                idle_seconds: 1200.0,
+                timeline,
+                since: Some(1_765_000_000),
+                apps: vec![
+                    AppUsage {
+                        app: "so.stencil.tern".to_owned(),
+                        seconds: 4800.0,
+                    },
+                    AppUsage {
+                        app: "zen".to_owned(),
+                        seconds: 2900.0,
+                    },
+                ],
+                current_app: Some("so.stencil.tern".to_owned()),
+                current_title: Some("resume".to_owned()),
+                status: "recording".to_owned(),
+            },
+            apps: vec![
+                EnrichedApp {
+                    app: "so.stencil.tern".to_owned(),
+                    display_name: "Tern".to_owned(),
+                    _category: "开发".to_owned(),
+                    seconds: 4800.0,
+                },
+                EnrichedApp {
+                    app: "zen".to_owned(),
+                    display_name: "Zen Browser".to_owned(),
+                    _category: "浏览".to_owned(),
+                    seconds: 2900.0,
+                },
+            ],
+            categories: vec![
+                CategoryUsage {
+                    category: "开发".to_owned(),
+                    seconds: 4800.0,
+                },
+                CategoryUsage {
+                    category: "浏览".to_owned(),
+                    seconds: 2900.0,
+                },
+            ],
+            week: (0..7)
+                .rev()
+                .filter_map(|ago| date.checked_sub_days(chrono::Days::new(ago)))
+                .enumerate()
+                .map(|(i, d)| DayUsage {
+                    date: d,
+                    seconds: (i as f64 + 1.0) * 1800.0,
+                })
+                .collect(),
+            web: WebSummary {
+                total_seconds: 1500.0,
+                domains: vec![WebDomainUsage {
+                    domain: "github.com".to_owned(),
+                    seconds: 1500.0,
+                    visits: 12,
+                }],
+                pages: vec![WebPageUsage {
+                    title: "Vitus213/TaiL".to_owned(),
+                    url: "https://github.com/Vitus213/TaiL".to_owned(),
+                    domain: "github.com".to_owned(),
+                    seconds: 1500.0,
+                    visits: 12,
+                }],
+                bucket: Some("aw-watcher-web-firefox".to_owned()),
+            },
+            tokens: TokenSummary {
+                date: date.to_string(),
+                source: "magpie@j1900".to_owned(),
+                available: true,
+                error: None,
+                requests: 128,
+                input_tokens: 1_200_000,
+                output_tokens: 110_000,
+                cache_read_tokens: 45_000,
+                cache_write_tokens: 0,
+                total_tokens: 1_355_000,
+                hourly_tokens,
+                models: vec![TokenModelUsage {
+                    model: "gemini-4-neon".to_owned(),
+                    provider: "gemini-2".to_owned(),
+                    requests: 128,
+                    input_tokens: 1_200_000,
+                    output_tokens: 110_000,
+                    cache_read_tokens: 45_000,
+                    cache_write_tokens: 0,
+                    total_tokens: 1_355_000,
+                }],
+                agents: vec![TokenAgentUsage {
+                    agent: "omp".to_owned(),
+                    requests: 128,
+                    total_tokens: 1_355_000,
+                }],
+                recent_days: vec![TokenDayUsage {
+                    date: date.to_string(),
+                    requests: 128,
+                    total_tokens: 1_355_000,
+                }],
+            },
+            timeline: vec![TimelineBlock {
+                start_epoch: 1_765_000_000.0,
+                end_epoch: 1_765_001_200.0,
+                seconds: 1200.0,
+                app: "so.stencil.tern".to_owned(),
+                title: "resume".to_owned(),
+            }],
+            titles,
+            current_meta: Some(AppMeta {
+                app_id: "so.stencil.tern".to_owned(),
+                display_name: "Tern".to_owned(),
+                category: "开发".to_owned(),
+                has_icon: true,
+            }),
+        }
+    }
+
+    /// Counts pixels whose RGB differs from pure background inside a region.
+    fn count_bright_text_pixels(canvas: &Canvas, rect: Rect) -> usize {
+        let w = canvas.width as usize;
+        let data = canvas.pixmap.data();
+        let x0 = (rect.x.max(0.0) as usize).min(w);
+        let x1 = ((rect.x + rect.w).max(0.0) as usize).min(w);
+        let y0 = (rect.y.max(0.0) as usize).min(canvas.height as usize);
+        let y1 = ((rect.y + rect.h).max(0.0) as usize).min(canvas.height as usize);
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4;
+                // Foreground text is bright (>160 in R/G/B)
+                if data[i] > 160 && data[i + 1] > 160 && data[i + 2] > 160 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn font_engine_loads_and_renders_visible_ascii_and_cjk_glyphs() {
+        let mut fonts = FontEngine::load_system();
+        assert!(
+            fonts.has_fonts(),
+            "system must provide at least one verified TrueType/OTF font"
+        );
+        let mut c = Canvas::new(320, 80);
+        c.pixmap.fill(canvas::bg_base());
+        let w_ascii = fonts.measure("2h 08m · Tern", 18.0, true);
+        let w_cjk = fonts.measure("今日活跃 专注", 18.0, false);
+        assert!(
+            w_ascii > 40.0,
+            "ASCII text advance width too small: {w_ascii}"
+        );
+        assert!(w_cjk > 40.0, "CJK text advance width too small: {w_cjk}");
+
+        c.draw_text(
+            &mut fonts,
+            "2h 08m · 今日活跃",
+            12.0,
+            20.0,
+            18.0,
+            true,
+            fg(),
+        );
+        let ink = count_bright_text_pixels(&c, Rect::new(0.0, 0.0, 320.0, 80.0));
+        assert!(
+            ink > 200,
+            "expected visible rendered text pixels (>200), got {ink}"
+        );
+    }
+
+    #[test]
+    fn all_five_dashboard_views_render_text_and_hit_targets() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (_resp_tx, resp_rx) = mpsc::channel();
+        let mut app = GuiApp {
+            view: View::Overview,
+            date,
+            selected_app: Some("so.stencil.tern".to_owned()),
+            data: Some(sample_data(date)),
+            loading: false,
+            error: None,
+            scroll_y: 0.0,
+            scroll_target: 0.0,
+            pointer_x: -1.0,
+            pointer_y: -1.0,
+            anim_t: 1.0,
+            spin_angle: 0.0,
+            last_tick: Instant::now(),
+            last_refresh: Instant::now(),
+            hits: Vec::new(),
+            tips: Vec::new(),
+            fonts: FontEngine::load_system(),
+            icons: IconCache::new(),
+            req_tx,
+            resp_rx,
+        };
+
+        let mut canvas = Canvas::new(1220, 800);
+        for view in [
+            View::Overview,
+            View::Apps,
+            View::Pages,
+            View::Tokens,
+            View::Timeline,
+        ] {
+            app.view = view;
+            app.render(&mut canvas);
+            assert!(
+                app.hits.len() >= 9,
+                "view {view:?} should register navigation + topbar hit boxes, got {}",
+                app.hits.len()
+            );
+            // Verify the content stage actually painted bright text pixels (not blank cards)
+            let stage_ink =
+                count_bright_text_pixels(&canvas, Rect::new(104.0, 86.0, 1100.0, 698.0));
+            assert!(
+                stage_ink > 100,
+                "view {view:?} rendered too few text pixels ({stage_ink}); text may be invisible"
+            );
+        }
+    }
+}
