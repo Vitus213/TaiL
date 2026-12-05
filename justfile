@@ -11,6 +11,10 @@ dev:
 build:
     cargo build
 
+
+# 编译 Rust-WASM 图表引擎
+wasm:
+    nix shell nixpkgs#lld -c rustc --edition=2024 --target wasm32-unknown-unknown --crate-type cdylib -C linker=wasm-ld -C opt-level=z -C lto=yes src/web/charts.rs -o src/web/charts.wasm
 # 运行测试
 test:
     cargo test

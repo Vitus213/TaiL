@@ -13,7 +13,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::model::{AppUsage, DayUsage, Snapshot, TitleUsage};
+use crate::model::{
+    AppUsage, DayUsage, Snapshot, TimelineBlock, TitleUsage, WebDomainUsage, WebPageUsage,
+    WebSummary,
+};
 
 const PAGE_SIZE: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +57,8 @@ struct EventData {
     title: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +372,226 @@ impl Client {
         });
         titles.truncate(limit);
         Ok(titles)
+    }
+
+    /// Active seconds of the viewed date and the `days - 1` days before it.
+    pub fn recent_days(&self, date: NaiveDate, days: u64) -> Result<Vec<DayUsage>> {
+        let count = days.clamp(1, 31);
+        let dates: Vec<NaiveDate> = (0..count)
+            .rev()
+            .filter_map(|ago| date.checked_sub_days(chrono::Days::new(ago)))
+            .collect();
+        let periods: Vec<String> = dates
+            .iter()
+            .map(|day| day_bounds(*day))
+            .collect::<Result<Vec<_>>>()?
+            .iter()
+            .map(|(start, end)| format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()))
+            .collect();
+        let query = format!(
+            r#"
+            windows = query_bucket("{}");
+            afk = query_bucket("{}");
+            awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
+            active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
+            return {{"seconds": sum_durations(active)}};
+        "#,
+            self.window_bucket, self.afk_bucket
+        );
+        let results: Vec<QueryDay> = self.query(&periods, &query, "daily active totals")?;
+        ensure!(
+            results.len() == dates.len(),
+            "ActivityWatch returned {} of {} daily totals",
+            results.len(),
+            dates.len()
+        );
+        Ok(dates
+            .into_iter()
+            .zip(results)
+            .map(|(date, day)| DayUsage {
+                date,
+                seconds: day.seconds,
+            })
+            .collect())
+    }
+
+    /// Web browsing summary (domains and pages) from any `web.tab.current` bucket,
+    /// intersected with not-afk when the AFK bucket exists.
+    pub fn web_summary(&self, date: NaiveDate, limit: usize) -> Result<WebSummary> {
+        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
+        let mut web_buckets: Vec<String> = buckets
+            .iter()
+            .filter(|(_, bucket)| bucket.kind == "web.tab.current")
+            .map(|(id, _)| id.clone())
+            .collect();
+        web_buckets.sort();
+        let Some(web_bucket) = web_buckets.into_iter().next() else {
+            return Ok(WebSummary {
+                total_seconds: 0.0,
+                domains: Vec::new(),
+                pages: Vec::new(),
+                bucket: None,
+            });
+        };
+
+        let started = Instant::now();
+        let (start, day_end) = day_bounds(date)?;
+        let end = day_end.min(Utc::now());
+        if start >= end {
+            return Ok(WebSummary {
+                total_seconds: 0.0,
+                domains: Vec::new(),
+                pages: Vec::new(),
+                bucket: Some(web_bucket),
+            });
+        }
+
+        let mut pages = 0;
+        let events = self.events_in_range(&web_bucket, start, end, started, &mut pages)?;
+        let start_ns = nanos(start)?;
+        let end_ns = nanos(end)?;
+
+        let mut domain_map: HashMap<String, (f64, usize)> = HashMap::new();
+        let mut page_map: HashMap<(String, String), (String, f64, usize)> = HashMap::new();
+        let mut total_seconds = 0.0_f64;
+
+        for event in events {
+            let Some(url) = event.data.url.as_deref().filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let ev_start = nanos(event.timestamp)?.max(start_ns);
+            let ev_end = nanos(event_end(&event)?)?.min(end_ns);
+            if ev_end <= ev_start {
+                continue;
+            }
+            let secs = (ev_end - ev_start) as f64 / NANOS_PER_SECOND;
+            if secs <= 0.0 {
+                continue;
+            }
+            let domain = extract_domain(url);
+            let title = event
+                .data
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(url)
+                .to_owned();
+            total_seconds += secs;
+            let d_entry = domain_map.entry(domain.clone()).or_insert((0.0, 0));
+            d_entry.0 += secs;
+            d_entry.1 += 1;
+
+            let clean_url = strip_url_fragment(url);
+            let p_entry = page_map
+                .entry((clean_url.to_owned(), domain))
+                .or_insert_with(|| (title.clone(), 0.0, 0));
+            if p_entry.0 == clean_url && title != clean_url {
+                p_entry.0 = title;
+            }
+            p_entry.1 += secs;
+            p_entry.2 += 1;
+        }
+
+        let mut domains: Vec<WebDomainUsage> = domain_map
+            .into_iter()
+            .map(|(domain, (seconds, visits))| WebDomainUsage {
+                domain,
+                seconds,
+                visits,
+            })
+            .collect();
+        domains.sort_unstable_by(|a, b| {
+            b.seconds
+                .total_cmp(&a.seconds)
+                .then_with(|| a.domain.cmp(&b.domain))
+        });
+        domains.truncate(limit);
+
+        let mut pages_vec: Vec<WebPageUsage> = page_map
+            .into_iter()
+            .map(|((url, domain), (title, seconds, visits))| WebPageUsage {
+                title,
+                url,
+                domain,
+                seconds,
+                visits,
+            })
+            .collect();
+        pages_vec.sort_unstable_by(|a, b| {
+            b.seconds
+                .total_cmp(&a.seconds)
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        pages_vec.truncate(limit);
+
+        Ok(WebSummary {
+            total_seconds,
+            domains,
+            pages: pages_vec,
+            bucket: Some(web_bucket),
+        })
+    }
+
+    /// Chronological activity blocks for the viewed date, merging consecutive
+    /// slices of the same app separated by short gaps (< 45s) for clean timeline rendering.
+    pub fn timeline_blocks(&self, date: NaiveDate) -> Result<Vec<TimelineBlock>> {
+        let started = Instant::now();
+        let (start, day_end) = day_bounds(date)?;
+        let end = day_end.min(Utc::now());
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
+        if !self.bucket_exists(&buckets, &self.window_bucket, "currentwindow")? {
+            return Ok(Vec::new());
+        }
+        let mut pages = 0;
+        let mut windows =
+            self.events_in_range(&self.window_bucket, start, end, started, &mut pages)?;
+        let start_ns = nanos(start)?;
+        let end_ns = nanos(end)?;
+        windows.sort_unstable_by_key(|ev| ev.timestamp);
+
+        let mut blocks: Vec<TimelineBlock> = Vec::new();
+        for ev in windows {
+            let Some(app) = ev.data.app.as_deref().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            let ev_start = nanos(ev.timestamp)?.max(start_ns);
+            let ev_end = nanos(event_end(&ev)?)?.min(end_ns);
+            if ev_end <= ev_start {
+                continue;
+            }
+            let s = ev_start as f64 / NANOS_PER_SECOND;
+            let e = ev_end as f64 / NANOS_PER_SECOND;
+            let dur = e - s;
+            if dur < 1.0 {
+                continue;
+            }
+            let title = ev.data.title.unwrap_or_default();
+            if let Some(last) = blocks.last_mut()
+                && last.app == app
+                && s - last.end_epoch <= 45.0
+            {
+                if e > last.end_epoch {
+                    last.seconds += e - last.end_epoch.max(s);
+                    last.end_epoch = e;
+                }
+                if !title.is_empty() && dur > 5.0 {
+                    last.title = title;
+                }
+                continue;
+            }
+            blocks.push(TimelineBlock {
+                start_epoch: s,
+                end_epoch: e,
+                seconds: dur,
+                app: app.to_owned(),
+                title,
+            });
+        }
+        Ok(blocks)
     }
 
     fn bucket_exists(
@@ -811,6 +1036,29 @@ fn add_interval(hourly: &mut [i128; 24], from: i64, to: i64) {
     }
 }
 
+fn extract_domain(url: &str) -> String {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        "local".to_owned()
+    } else {
+        host.strip_prefix("www.").unwrap_or(&host).to_owned()
+    }
+}
+
+fn strip_url_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +1072,7 @@ mod tests {
                 app: app.map(str::to_owned),
                 title: None,
                 status: status.map(str::to_owned),
+                url: None,
             },
         }
     }

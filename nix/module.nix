@@ -53,6 +53,24 @@ in
       ];
       description = "Extra arguments appended to tailctl watch.";
     };
+
+    web.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Run the local TaiL Rust-WASM web dashboard service (`tailctl serve`).";
+    };
+
+    web.listen = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:5678";
+      description = "Listen address for the local TaiL web dashboard.";
+    };
+
+    web.magpieHost = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "j1900";
+      description = "SSH host (or `local`) providing Magpie usage.jsonl for token metrics; null disables.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -106,6 +124,44 @@ in
       };
 
       Install.WantedBy = [ "niri.service" ];
+    };
+
+    systemd.user.services.tailctl-web = lib.mkIf cfg.web.enable {
+      Unit = {
+        Description = "tailctl local web dashboard (Rust-WASM)";
+        Documentation = "https://github.com/Vitus213/TaiL";
+        After = [ "network.target" ] ++ lib.optional cfg.server.enable "activitywatch.service";
+        StartLimitIntervalSec = 0;
+      };
+
+      Service = {
+        ExecStart = lib.concatStringsSep " " (
+          [
+            (lib.getExe cfg.package)
+            "serve"
+            "--listen"
+            cfg.web.listen
+            "--server"
+            cfg.server.url
+          ]
+          ++ lib.optionals (cfg.hostname != null) [
+            "--host"
+            cfg.hostname
+          ]
+          ++ lib.optionals (cfg.web.magpieHost != null) [
+            "--magpie-host"
+            cfg.web.magpieHost
+          ]
+        );
+        Environment = lib.optionals (cfg.web.magpieHost == null) [
+          "TAILCTL_MAGPIE_DISABLE=1"
+        ];
+        Restart = "on-failure";
+        RestartSec = 2;
+        NoNewPrivileges = true;
+      };
+
+      Install.WantedBy = [ "default.target" ];
     };
   };
 }

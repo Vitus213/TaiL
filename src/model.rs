@@ -35,6 +35,96 @@ pub struct DayUsage {
     pub seconds: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDomainUsage {
+    pub domain: String,
+    pub seconds: f64,
+    pub visits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebPageUsage {
+    pub title: String,
+    pub url: String,
+    pub domain: String,
+    pub seconds: f64,
+    pub visits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSummary {
+    pub total_seconds: f64,
+    pub domains: Vec<WebDomainUsage>,
+    pub pages: Vec<WebPageUsage>,
+    pub bucket: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineBlock {
+    pub start_epoch: f64,
+    pub end_epoch: f64,
+    pub seconds: f64,
+    pub app: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenModelUsage {
+    pub model: String,
+    pub provider: String,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenAgentUsage {
+    pub agent: String,
+    pub requests: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenDayUsage {
+    pub date: String,
+    pub requests: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenSummary {
+    pub date: String,
+    pub source: String,
+    pub available: bool,
+    pub error: Option<String>,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub hourly_tokens: [u64; 24],
+    pub models: Vec<TokenModelUsage>,
+    pub agents: Vec<TokenAgentUsage>,
+    pub recent_days: Vec<TokenDayUsage>,
+}
+
+/// 紧凑 token 数：`842`、`12.4K`、`3.18M`。
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000_000 {
+        format!("{:.2}B", tokens as f64 / 1_000_000_000.0)
+    } else if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
 /// 紧凑时长：`42s`、`5m03s`、`1h02m`。
 pub fn format_duration(seconds: f64) -> String {
     let secs = seconds.floor().max(0.0) as u64;

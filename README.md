@@ -1,9 +1,8 @@
 # tailctl（TaiL v2）
 
-> niri 桌面的时间记录：事件驱动采集器 + ActivityWatch 存储 + htop 风格的终端看板。
+> niri 桌面的时间记录：事件驱动采集器 + ActivityWatch 存储 + Rust-WASM 现代仪表盘（Tai 风格）+ Noctalia 顶部状态栏绿松石入口。
 
-v1 的 Hyprland IPC 采集与 egui 图形界面（tag `v1-gui`）已被整体替换：桌面上不再有常驻
-GUI，采集器 `tailctl watch` 常驻内存约 5 MB，看板 `tailctl` 只在打开时运行。
+内置零依赖本地 HTTP 服务与 Rust 编译的 WebAssembly 图表引擎（`src/web/charts.rs` → `charts.wasm`），展示每日使用时长、应用排行与原生图标、网页站点/页面记录、每日时间轨迹，以及 `j1900` 上 Magpie 的今日与 7 日 Token 用量；同时保留终端看板 `tailctl tui`。
 
 ## 架构
 
@@ -74,11 +73,14 @@ inputs.tailctl = {
 
 ## 使用
 
-```bash
-tailctl                   # 今天（默认 1 秒刷新）
+```
+tailctl open              # 一键打开或聚焦现代仪表盘窗口（自动拉起服务）
+tailctl serve             # 启动本地 Web 仪表盘服务（默认 127.0.0.1:5678）
+tailctl update            # 从 GitHub Releases 更新到 ~/.local/bin/tailctl（不依赖 Nix 重建）
+tailctl update --check    # 仅检查最新版本
+tailctl status --json     # JSON 摘要（含今日活跃时长、Top 应用、Magpie Token）
+tailctl tui               # 终端看板（默认今天）
 tailctl --date 2026-11-30 # 指定日期
-tailctl --host apollo --server http://127.0.0.1:5600   # 看其他机器的 bucket
-tailctl status            # 一次性文本摘要（脚本 / Noctalia 组件可用）
 tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
 ```
 

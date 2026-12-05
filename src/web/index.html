@@ -1,0 +1,1759 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>TaiL</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<style>
+:root {
+  --bg: #0a1019;
+  --bg-glow-1: rgba(45, 212, 191, 0.10);
+  --bg-glow-2: rgba(56, 189, 248, 0.07);
+  --surface: rgba(16, 25, 39, 0.78);
+  --surface-2: rgba(22, 34, 52, 0.84);
+  --surface-hover: rgba(30, 46, 70, 0.92);
+  --border: rgba(148, 163, 184, 0.11);
+  --border-hi: rgba(45, 212, 191, 0.34);
+  --fg: #edf4fb;
+  --fg-2: #94a7be;
+  --fg-3: #64768d;
+  --turq: #2dd4bf;
+  --turq-soft: rgba(45, 212, 191, 0.14);
+  --turq-bright: #5eead4;
+  --cyan: #38bdf8;
+  --indigo: #818cf8;
+  --emerald: #34d399;
+  --amber: #fbbf24;
+  --rose: #f472b6;
+  --r-xl: 24px;
+  --r-lg: 18px;
+  --r-md: 14px;
+  --r-pill: 999px;
+  --spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --shadow: 0 14px 38px rgba(3, 8, 18, 0.42);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(620px 420px at 14% 8%, var(--bg-glow-1), transparent 70%),
+    radial-gradient(540px 420px at 86% 18%, var(--bg-glow-2), transparent 72%);
+}
+
+/* Shell Layout */
+.app {
+  position: relative;
+  display: grid;
+  grid-template-columns: 76px 1fr;
+  height: 100vh;
+  gap: 16px;
+  padding: 16px;
+}
+
+/* Left Icon Rail */
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 0;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  backdrop-filter: blur(22px);
+  box-shadow: var(--shadow);
+}
+
+.brand {
+  width: 44px;
+  height: 44px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, rgba(45, 212, 191, 0.24), rgba(13, 148, 136, 0.10));
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  color: var(--turq-bright);
+  margin-bottom: 10px;
+  transition: transform 0.32s var(--spring), box-shadow 0.32s var(--spring);
+}
+.brand:hover {
+  transform: scale(1.06) rotate(-4deg);
+  box-shadow: 0 0 22px rgba(45, 212, 191, 0.28);
+}
+
+.nav-btn {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: color 0.22s ease, background 0.24s var(--spring), transform 0.24s var(--spring), border-color 0.24s ease;
+}
+.nav-btn:hover {
+  color: var(--fg);
+  background: rgba(148, 163, 184, 0.10);
+  transform: translateY(-1px);
+}
+.nav-btn.active {
+  color: var(--turq-bright);
+  background: var(--turq-soft);
+  border-color: var(--border-hi);
+  box-shadow: 0 6px 18px rgba(45, 212, 191, 0.16);
+}
+.nav-btn.active::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  width: 4px;
+  height: 20px;
+  border-radius: 0 4px 4px 0;
+  background: var(--turq);
+}
+.nav-btn svg, .icon-btn svg {
+  width: 21px;
+  height: 21px;
+  stroke-width: 1.9;
+}
+
+.rail-spacer { flex: 1; }
+
+.live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--turq);
+  box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.55);
+  animation: pulse 2.4s infinite;
+}
+.live-dot.idle { background: var(--cyan); animation: none; opacity: 0.7; }
+.live-dot.off { background: var(--fg-3); animation: none; opacity: 0.5; }
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0.55); }
+  70% { box-shadow: 0 0 0 9px rgba(45, 212, 191, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(45, 212, 191, 0); }
+}
+
+/* Main Area */
+.main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Top Bar */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  backdrop-filter: blur(22px);
+}
+
+.date-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.06);
+  color: var(--fg-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: all 0.22s var(--spring);
+}
+.icon-btn:hover {
+  color: var(--fg);
+  border-color: var(--border-hi);
+  background: var(--turq-soft);
+  transform: scale(1.04);
+}
+.icon-btn:active { transform: scale(0.95); }
+.icon-btn.spinning svg { animation: spin 0.75s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.date-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.06);
+  color: var(--fg);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: all 0.22s var(--spring);
+}
+.date-pill:hover {
+  border-color: var(--border-hi);
+  background: var(--turq-soft);
+}
+.date-pill input[type="date"] {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  width: 0;
+  height: 0;
+}
+
+.focus-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  height: 36px;
+  padding: 0 14px 0 8px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.06);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--fg-2);
+  overflow: hidden;
+}
+.focus-pill img {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+.focus-pill .f-app {
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.focus-pill .f-title {
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Scrollable Content Stage */
+.stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.18) transparent;
+}
+.stage::-webkit-scrollbar { width: 6px; }
+.stage::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.18);
+  border-radius: 99px;
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: fadeSlide 0.34s var(--spring);
+}
+@keyframes fadeSlide {
+  from { opacity: 0; transform: translateY(10px) scale(0.992); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Cards */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  padding: 18px 20px;
+  backdrop-filter: blur(22px);
+  box-shadow: var(--shadow);
+  transition: border-color 0.25s ease, transform 0.28s var(--spring);
+}
+.card:hover { border-color: rgba(148, 163, 184, 0.20); }
+
+/* KPI Strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.kpi {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  backdrop-filter: blur(20px);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.26s var(--spring), border-color 0.25s ease, background 0.25s ease;
+}
+.kpi:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-hi);
+  background: var(--surface-2);
+}
+.kpi-ico {
+  width: 46px;
+  height: 46px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.kpi-ico svg { width: 22px; height: 22px; stroke-width: 2; }
+.kpi-ico.turq { background: rgba(45, 212, 191, 0.15); color: var(--turq-bright); }
+.kpi-ico.cyan { background: rgba(56, 189, 248, 0.15); color: var(--cyan); }
+.kpi-ico.indigo { background: rgba(129, 140, 248, 0.15); color: var(--indigo); }
+.kpi-ico.emerald { background: rgba(52, 211, 153, 0.15); color: var(--emerald); }
+
+.kpi-body { min-width: 0; flex: 1; }
+.kpi-val {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--fg-2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kpi-app-ico {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+/* Bento Grid */
+.bento-2 {
+  display: grid;
+  grid-template-columns: 1.65fr 1fr;
+  gap: 14px;
+}
+.bento-eq {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 14px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  gap: 10px;
+}
+.card-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.card-tag svg {
+  width: 17px;
+  height: 17px;
+  color: var(--turq);
+  stroke-width: 2;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.chip.turq {
+  background: var(--turq-soft);
+  border-color: var(--border-hi);
+  color: var(--turq-bright);
+}
+
+/* Charts (WASM SVG) */
+.chart-wrap {
+  position: relative;
+  width: 100%;
+}
+.chart-svg, .trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.bar-rect {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: barRise 0.55s var(--spring) both;
+  cursor: pointer;
+  transition: filter 0.18s ease, opacity 0.18s ease;
+}
+.bar-rect:hover { filter: brightness(1.22); }
+@keyframes barRise {
+  from { transform: scaleY(0.08); opacity: 0.25; }
+  to { transform: scaleY(1); opacity: 1; }
+}
+.trend-bar {
+  cursor: pointer;
+  transition: filter 0.2s ease, opacity 0.2s ease;
+}
+.trend-bar:hover { filter: brightness(1.2); }
+
+.chart-tip {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(10, 16, 25, 0.90);
+  border: 1px solid var(--border-hi);
+  color: var(--turq-bright);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.16s ease, transform 0.16s var(--spring);
+}
+.chart-tip.show { opacity: 1; transform: translateY(0); }
+
+/* Donut + Legend */
+.donut-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.donut-box {
+  position: relative;
+  width: 136px;
+  height: 136px;
+  flex-shrink: 0;
+}
+.donut-svg { width: 100%; height: 100%; }
+.donut-seg {
+  transition: stroke-dasharray 0.55s var(--spring), stroke-dashoffset 0.55s var(--spring);
+}
+.donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.donut-pct {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+.donut-sub {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.legend {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.leg-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.leg-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.leg-name { color: var(--fg-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leg-val { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* App Ranking Rows (Tai style) */
+.rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rank-row {
+  display: grid;
+  grid-template-columns: 38px 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-lg);
+  background: rgba(148, 163, 184, 0.045);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all 0.22s var(--spring);
+}
+.rank-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  transform: translateX(3px);
+}
+.rank-row.selected {
+  background: var(--turq-soft);
+  border-color: var(--border-hi);
+}
+.app-ico {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  padding: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  object-fit: contain;
+  flex-shrink: 0;
+}
+.rank-mid {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rank-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rank-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rank-cat {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.10);
+  color: var(--fg-2);
+  flex-shrink: 0;
+}
+.meter {
+  height: 7px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.10);
+  overflow: hidden;
+}
+.meter-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: linear-gradient(90deg, var(--turq), var(--cyan));
+  transition: width 0.55s var(--spring);
+}
+.rank-right {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.rank-dur {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.rank-pct {
+  font-size: 11px;
+  color: var(--fg-3);
+  margin-top: 2px;
+}
+
+/* Trend Days Strip */
+.day-labels {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  margin-top: 4px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.day-labels span.sel { color: var(--turq-bright); font-weight: 700; }
+
+/* Search Input */
+.search-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.07);
+  border: 1px solid var(--border);
+  color: var(--fg-2);
+  width: 210px;
+}
+.search-pill input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  width: 100%;
+}
+.search-pill input::placeholder { color: var(--fg-3); }
+.search-pill svg { width: 15px; height: 15px; flex-shrink: 0; }
+
+/* Detail Panel (Titles / Pages / Models) */
+.sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 460px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.sub-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 13px;
+  border-radius: var(--r-md);
+  background: rgba(148, 163, 184, 0.045);
+  border: 1px solid transparent;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+.sub-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+.sub-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sub-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sub-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--turq-bright);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Segmented Pills */
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.seg button {
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s var(--spring);
+}
+.seg button.active {
+  background: var(--turq);
+  color: #042f2e;
+}
+
+/* Timeline Stream */
+.tl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tl-row {
+  display: grid;
+  grid-template-columns: 88px 34px 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: rgba(148, 163, 184, 0.045);
+  border: 1px solid transparent;
+  transition: all 0.2s var(--spring);
+}
+.tl-row:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+}
+.tl-time {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.tl-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  object-fit: contain;
+}
+
+/* Empty State */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 42px 20px;
+  color: var(--fg-3);
+  font-size: 13px;
+}
+.empty svg { width: 32px; height: 32px; opacity: 0.45; }
+
+/* Responsive */
+@media (max-width: 1020px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bento-2, .bento-eq { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: 1fr 64px; padding: 10px; }
+  .rail {
+    grid-row: 2;
+    flex-direction: row;
+    justify-content: space-around;
+    padding: 0 12px;
+  }
+  .brand, .rail-spacer, .focus-pill { display: none; }
+  .nav-btn.active::before { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Icon-first Navigation Rail -->
+  <aside class="rail" aria-label="Navigation">
+    <div class="brand" title="TaiL">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" width="23" height="23">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M12 7v5l3.5 2.2"/>
+      </svg>
+    </div>
+
+    <button class="nav-btn active" data-view="overview" title="概览">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="2.2"/>
+        <rect x="14" y="3" width="7" height="7" rx="2.2"/>
+        <rect x="3" y="14" width="7" height="7" rx="2.2"/>
+        <rect x="14" y="14" width="7" height="7" rx="2.2"/>
+      </svg>
+    </button>
+
+    <button class="nav-btn" data-view="apps" title="应用排行">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 7h16M4 12h12M4 17h8"/>
+        <circle cx="19" cy="17" r="2"/>
+      </svg>
+    </button>
+
+    <button class="nav-btn" data-view="pages" title="网页记录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>
+      </svg>
+    </button>
+
+    <button class="nav-btn" data-view="tokens" title="Token 用量">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l2.6 5.6L21 11l-6.4 2.4L12 19l-2.6-5.6L3 11l6.4-2.4L12 3z"/>
+      </svg>
+    </button>
+
+    <button class="nav-btn" data-view="timeline" title="每日轨迹">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 4v16"/>
+        <circle cx="12" cy="7" r="2.2" fill="currentColor"/>
+        <circle cx="12" cy="13" r="2.2" fill="currentColor"/>
+        <circle cx="12" cy="18.5" r="1.8"/>
+        <path d="M16 7h4M4 13h4M16 18.5h3"/>
+      </svg>
+    </button>
+
+    <div class="rail-spacer"></div>
+    <div id="liveDot" class="live-dot" title="采集状态"></div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <div class="main">
+    <header class="topbar">
+      <div class="date-bar">
+        <button id="prevDay" class="icon-btn" title="前一天">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 18l-6-6 6-6"/>
+          </svg>
+        </button>
+        <label class="date-pill" id="dateLabel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15">
+            <rect x="3" y="5" width="18" height="16" rx="3"/>
+            <path d="M16 3v4M8 3v4M3 10h18"/>
+          </svg>
+          <span id="dateText">—</span>
+          <input id="dateInput" type="date" />
+        </label>
+        <button id="nextDay" class="icon-btn" title="后一天">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18l6-6-6-6"/>
+          </svg>
+        </button>
+        <button id="todayBtn" class="icon-btn" title="回到今天">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.5"/>
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="focusPill" class="focus-pill" hidden>
+        <img id="focusIcon" alt="" />
+        <span id="focusApp" class="f-app"></span>
+        <span id="focusTitle" class="f-title"></span>
+      </div>
+
+      <div class="top-right">
+        <button id="refreshBtn" class="icon-btn" title="刷新">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <path d="M21 3v6h-6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="stage">
+      <!-- OVERVIEW -->
+      <section id="view-overview" class="view">
+        <div class="kpi-grid">
+          <div class="kpi" data-jump="timeline" title="活跃时长">
+            <div class="kpi-ico turq">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="kpiActive" class="kpi-val">—</div>
+              <div id="kpiActiveSub" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="kpi" data-jump="apps" title="最常用应用">
+            <div class="kpi-ico cyan">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2l3 6.5 7 .8-5.2 4.8 1.4 6.9L12 17.6 5.8 21l1.4-6.9L2 9.3l7-.8L12 2z"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="kpiTop" class="kpi-val">—</div>
+              <div id="kpiTopSub" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="kpi" data-jump="tokens" title="今日 Token">
+            <div class="kpi-ico indigo">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l2.6 5.6L21 11l-6.4 2.4L12 19l-2.6-5.6L3 11l6.4-2.4L12 3z"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="kpiTokens" class="kpi-val">—</div>
+              <div id="kpiTokensSub" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="kpi" data-jump="pages" title="网页浏览">
+            <div class="kpi-ico emerald">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="kpiWeb" class="kpi-val">—</div>
+              <div id="kpiWebSub" class="kpi-sub">—</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 17l5-5 4 4 9-9"/><path d="M14 7h7v7"/>
+                </svg>
+                24h
+              </span>
+              <span id="peakChip" class="chip turq">—</span>
+            </div>
+            <div class="chart-wrap">
+              <div id="hourlyChart"></div>
+              <div id="hourlyTip" class="chart-tip"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12A9 9 0 1 1 12 3v9z"/>
+                </svg>
+                分布
+              </span>
+              <span id="focusRateChip" class="chip">—</span>
+            </div>
+            <div class="donut-row">
+              <div class="donut-box">
+                <div id="donutChart"></div>
+                <div class="donut-center">
+                  <div id="donutPct" class="donut-pct">—</div>
+                  <div id="donutSub" class="donut-sub">专注</div>
+                </div>
+              </div>
+              <div id="catLegend" class="legend"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-eq">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9h8M8 14h5"/>
+                </svg>
+                Top
+              </span>
+              <span id="appCountChip" class="chip">—</span>
+            </div>
+            <div id="overviewApps" class="rank-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4"/>
+                </svg>
+                7d
+              </span>
+              <span id="weekTotalChip" class="chip">—</span>
+            </div>
+            <div id="weekChart"></div>
+            <div id="weekLabels" class="day-labels"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- APPS VIEW -->
+      <section id="view-apps" class="view" hidden>
+        <div class="bento-eq">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 7h16M4 12h12M4 17h8"/>
+                </svg>
+                应用
+              </span>
+              <div class="search-pill">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>
+                </svg>
+                <input id="appSearch" type="text" placeholder="筛选..." />
+              </div>
+            </div>
+            <div id="allApps" class="rank-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span id="detailAppHead" class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>
+                </svg>
+                窗口
+              </span>
+              <span id="detailAppDur" class="chip turq">—</span>
+            </div>
+            <div id="appTitles" class="sub-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGES VIEW -->
+      <section id="view-pages" class="view" hidden>
+        <div class="bento-eq">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"/><path d="M3 12h18"/>
+                </svg>
+                站点
+              </span>
+              <span id="webTotalChip" class="chip turq">—</span>
+            </div>
+            <div id="webDomains" class="rank-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>
+                </svg>
+                页面
+              </span>
+              <span id="webPageCount" class="chip">—</span>
+            </div>
+            <div id="webPages" class="sub-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TOKENS VIEW (Magpie) -->
+      <section id="view-tokens" class="view" hidden>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-ico turq">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l2.6 5.6L21 11l-6.4 2.4L12 19l-2.6-5.6L3 11l6.4-2.4L12 3z"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="tokTotal" class="kpi-val">—</div>
+              <div id="tokReq" class="kpi-sub">—</div>
+            </div>
+          </div>
+
+          <div class="kpi">
+            <div class="kpi-ico cyan">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 19V5M5 12l7-7 7 7"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="tokIn" class="kpi-val">—</div>
+              <div class="kpi-sub">Input</div>
+            </div>
+          </div>
+
+          <div class="kpi">
+            <div class="kpi-ico indigo">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 5v14M19 12l-7 7-7-7"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="tokOut" class="kpi-val">—</div>
+              <div class="kpi-sub">Output</div>
+            </div>
+          </div>
+
+          <div class="kpi">
+            <div class="kpi-ico emerald">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>
+              </svg>
+            </div>
+            <div class="kpi-body">
+              <div id="tokCache" class="kpi-val">—</div>
+              <div id="tokSource" class="kpi-sub">Cache</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-2">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 17l5-5 4 4 9-9"/>
+                </svg>
+                24h
+              </span>
+              <span id="tokPeakChip" class="chip turq">—</span>
+            </div>
+            <div class="chart-wrap">
+              <div id="tokHourlyChart"></div>
+              <div id="tokHourlyTip" class="chart-tip"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="5" width="18" height="16" rx="3"/>
+                </svg>
+                7d
+              </span>
+              <span id="tokWeekChip" class="chip">—</span>
+            </div>
+            <div id="tokWeekChart"></div>
+            <div id="tokWeekLabels" class="day-labels"></div>
+          </div>
+        </div>
+
+        <div class="bento-eq">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/>
+                </svg>
+                模型
+              </span>
+              <span id="tokModelCount" class="chip">—</span>
+            </div>
+            <div id="tokModels" class="sub-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-tag">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/>
+                </svg>
+                客户端
+              </span>
+            </div>
+            <div id="tokAgents" class="sub-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TIMELINE VIEW -->
+      <section id="view-timeline" class="view" hidden>
+        <div class="card">
+          <div class="card-head">
+            <span class="card-tag">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 4v16"/><circle cx="12" cy="8" r="2"/><circle cx="12" cy="16" r="2"/>
+              </svg>
+              轨迹
+            </span>
+            <span id="tlCount" class="chip turq">—</span>
+          </div>
+          <div id="tlList" class="tl-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script type="module">
+const PALETTE = ["#2dd4bf", "#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#f472b6", "#94a3b8", "#64748b"];
+const $ = (id) => document.getElementById(id);
+
+let wasm = null;
+let state = {
+  view: "overview",
+  date: localIsoDate(new Date()),
+  data: null,
+  selectedApp: null,
+  appFilter: "",
+  timelineDate: null,
+  timelineData: null,
+};
+
+function localIsoDate(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function shiftDate(iso, delta) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d + delta);
+  return localIsoDate(dt);
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(r).padStart(2, "0")}s`;
+  return `${r}s`;
+}
+
+function fmtTok(n) {
+  const v = Number(n || 0);
+  if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
+  return String(v);
+}
+
+function fmtClock(epochSec) {
+  const d = new Date(epochSec * 1000);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function iconUrl(appId) {
+  return `/api/icon/${encodeURIComponent(appId)}`;
+}
+
+// Rust-WASM Chart Bridge
+async function initWasm() {
+  const resp = await fetch("/charts.wasm");
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  wasm = instance.exports;
+}
+
+function wasmReadOut() {
+  const ptr = wasm.out_ptr();
+  const len = wasm.out_len();
+  return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+}
+
+function wasmSetInput(arr) {
+  const ptr = wasm.in_ptr();
+  const view = new Float64Array(wasm.memory.buffer, ptr, 128);
+  view.fill(0);
+  for (let i = 0; i < Math.min(arr.length, 128); i++) view[i] = Number(arr[i] || 0);
+}
+
+function renderHourly(el, tipEl, values, activeHour, mode) {
+  if (!wasm) return;
+  wasmSetInput(values);
+  wasm.render_hourly_svg(activeHour, mode);
+  el.innerHTML = wasmReadOut();
+  el.querySelectorAll(".bar-rect").forEach((rect) => {
+    rect.addEventListener("mouseenter", () => {
+      const hr = Number(rect.dataset.hr);
+      const val = Number(rect.dataset.val);
+      const label = `${String(hr).padStart(2, "0")}:00`;
+      tipEl.textContent = mode === 1 ? `${label} · ${fmtTok(val)}` : `${label} · ${fmtDur(val)}`;
+      tipEl.classList.add("show");
+    });
+    rect.addEventListener("mouseleave", () => tipEl.classList.remove("show"));
+  });
+}
+
+function renderDonut(el, values) {
+  if (!wasm) return;
+  wasmSetInput(values);
+  wasm.render_donut_svg(values.length);
+  el.innerHTML = wasmReadOut();
+}
+
+function renderTrend(el, values, selectedIdx, mode, onPick) {
+  if (!wasm) return;
+  wasmSetInput(values);
+  wasm.render_trend_svg(values.length, selectedIdx, mode);
+  el.innerHTML = wasmReadOut();
+  if (onPick) {
+    el.querySelectorAll(".trend-bar").forEach((bar) => {
+      bar.addEventListener("click", () => onPick(Number(bar.dataset.idx)));
+    });
+  }
+}
+
+function switchView(next) {
+  state.view = next;
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === next);
+  });
+  document.querySelectorAll(".view").forEach((v) => {
+    v.hidden = v.id !== `view-${next}`;
+  });
+  if (next === "timeline") loadTimeline();
+  if (next === "apps" && state.selectedApp) loadAppTitles(state.selectedApp);
+}
+
+async function loadOverview(forceTokenRefresh = false) {
+  const btn = $("refreshBtn");
+  btn.classList.add("spinning");
+  try {
+    const q = new URLSearchParams({ date: state.date, days: "7" });
+    if (forceTokenRefresh) q.set("refresh", "1");
+    const resp = await fetch(`/api/overview?${q}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    state.data = await resp.json();
+    renderAll();
+    if (state.view === "timeline" && state.timelineDate !== state.date) {
+      loadTimeline();
+    }
+  } catch (e) {
+    console.error("overview error:", e);
+  } finally {
+    btn.classList.remove("spinning");
+  }
+}
+
+async function loadAppTitles(appId) {
+  if (!appId) return;
+  state.selectedApp = appId;
+  const appObj = state.data?.apps?.find((a) => a.app === appId);
+  $("detailAppHead").innerHTML = appObj
+    ? `<img src="${iconUrl(appId)}" class="kpi-app-ico" alt="" /> ${esc(appObj.display_name)}`
+    : esc(appId);
+  $("detailAppDur").textContent = appObj ? fmtDur(appObj.seconds) : "—";
+
+  try {
+    const resp = await fetch(`/api/titles?date=${encodeURIComponent(state.date)}&app=${encodeURIComponent(appId)}&limit=40`);
+    const payload = await resp.json();
+    const list = payload.titles || [];
+    if (!list.length) {
+      $("appTitles").innerHTML = `<div class="empty"><span>暂无窗口标题记录</span></div>`;
+      return;
+    }
+    $("appTitles").innerHTML = list
+      .map(
+        (t) => `<div class="sub-row">
+          <div class="sub-title" title="${esc(t.title)}">${esc(t.title)}</div>
+          <div class="sub-val">${fmtDur(t.seconds)}</div>
+        </div>`
+      )
+      .join("");
+  } catch {
+    $("appTitles").innerHTML = `<div class="empty"><span>加载失败</span></div>`;
+  }
+}
+
+async function loadTimeline() {
+  state.timelineDate = state.date;
+  try {
+    const resp = await fetch(`/api/timeline?date=${encodeURIComponent(state.date)}`);
+    const payload = await resp.json();
+    state.timelineData = payload;
+    const blocks = (payload.blocks || []).slice().reverse();
+    $("tlCount").textContent = `${blocks.length} 段`;
+    if (!blocks.length) {
+      $("tlList").innerHTML = `<div class="empty"><span>当日暂无活动轨迹</span></div>`;
+      return;
+    }
+    const metas = payload.metas || {};
+    $("tlList").innerHTML = blocks
+      .slice(0, 120)
+      .map((b) => {
+        const meta = metas[b.app] || { display_name: b.app };
+        return `<div class="tl-row">
+          <div class="tl-time">${fmtClock(b.start_epoch)}–${fmtClock(b.end_epoch)}</div>
+          <img class="tl-ico" src="${iconUrl(b.app)}" alt="" loading="lazy" />
+          <div style="min-width:0">
+            <div class="sub-title">${esc(meta.display_name)}</div>
+            <div class="sub-meta" title="${esc(b.title)}">${esc(b.title || b.app)}</div>
+          </div>
+          <div class="sub-val">${fmtDur(b.seconds)}</div>
+        </div>`;
+      })
+      .join("");
+  } catch {
+    $("tlList").innerHTML = `<div class="empty"><span>轨迹加载失败</span></div>`;
+  }
+}
+
+function renderAll() {
+  const d = state.data;
+  if (!d) return;
+  const snap = d.snapshot;
+  const todayIso = localIsoDate(new Date());
+  const isToday = state.date === todayIso;
+  const nowHour = isToday ? new Date().getHours() : -1;
+
+  // Date & live dot
+  $("dateText").textContent = isToday ? `${state.date} · 今日` : state.date;
+  $("dateInput").value = state.date;
+  const dot = $("liveDot");
+  dot.className = "live-dot" + (snap.status.includes("idle") ? " idle" : snap.status.includes("offline") ? " off" : "");
+  dot.title = snap.status || "LIVE";
+
+  // Current focus pill
+  if (snap.current_app) {
+    $("focusPill").hidden = false;
+    $("focusIcon").src = iconUrl(snap.current_app);
+    $("focusApp").textContent = d.current_meta?.display_name || snap.current_app;
+    $("focusTitle").textContent = snap.current_title || "";
+  } else {
+    $("focusPill").hidden = true;
+  }
+
+  // KPIs
+  $("kpiActive").textContent = fmtDur(snap.active_seconds);
+  const sinceTxt = snap.since ? `${fmtClock(snap.since)} 起` : "无活跃";
+  $("kpiActiveSub").textContent = `${sinceTxt} · 空闲 ${fmtDur(snap.idle_seconds)}`;
+
+  const top = d.apps[0];
+  if (top) {
+    $("kpiTop").textContent = top.display_name;
+    const pct = snap.active_seconds > 0 ? Math.round((top.seconds / snap.active_seconds) * 100) : 0;
+    $("kpiTopSub").innerHTML = `<img class="kpi-app-ico" src="${iconUrl(top.app)}" alt="" /> ${fmtDur(top.seconds)} · ${pct}%`;
+  } else {
+    $("kpiTop").textContent = "—";
+    $("kpiTopSub").textContent = "暂无应用";
+  }
+
+  const tok = d.tokens;
+  if (tok && tok.available) {
+    $("kpiTokens").textContent = fmtTok(tok.total_tokens);
+    $("kpiTokensSub").textContent = `${tok.requests} req · ${tok.source}`;
+  } else {
+    $("kpiTokens").textContent = "—";
+    $("kpiTokensSub").textContent = tok?.error ? "Magpie 离线" : "未连接";
+  }
+
+  const web = d.web;
+  $("kpiWeb").textContent = fmtDur(web?.total_seconds || 0);
+  $("kpiWebSub").textContent = web?.domains?.length ? `${web.domains.length} 站点 · ${web.domains[0].domain}` : "暂无网页记录";
+
+  // 24h Activity chart (Rust-WASM)
+  const timeline = snap.timeline || new Array(24).fill(0);
+  let peakHr = 0, peakVal = 0;
+  timeline.forEach((v, i) => { if (v > peakVal) { peakVal = v; peakHr = i; } });
+  $("peakChip").textContent = peakVal > 0 ? `${String(peakHr).padStart(2, "0")}:00 · ${fmtDur(peakVal)}` : "—";
+  renderHourly($("hourlyChart"), $("hourlyTip"), timeline, nowHour, 0);
+
+  // Category Donut (Rust-WASM)
+  const cats = d.categories || [];
+  const totalObs = snap.active_seconds + snap.idle_seconds;
+  const focusPct = totalObs > 0 ? Math.round((snap.active_seconds / totalObs) * 100) : 0;
+  $("donutPct").textContent = `${focusPct}%`;
+  $("focusRateChip").textContent = `${cats.length} 类`;
+  renderDonut($("donutChart"), cats.map((c) => c.seconds));
+  $("catLegend").innerHTML = cats.slice(0, 5).map((c, idx) =>
+    `<div class="leg-item">
+      <span class="leg-dot" style="background:${PALETTE[idx % PALETTE.length]}"></span>
+      <span class="leg-name">${esc(c.category)}</span>
+      <span class="leg-val">${fmtDur(c.seconds)}</span>
+    </div>`
+  ).join("") || `<div class="leg-item"><span class="leg-name">暂无分类</span></div>`;
+
+  // Top Apps (Overview)
+  $("appCountChip").textContent = `${d.apps.length} 应用`;
+  renderAppList($("overviewApps"), d.apps.slice(0, 6), snap.active_seconds, (appId) => {
+    state.selectedApp = appId;
+    switchView("apps");
+  });
+
+  // 7-day trend (Rust-WASM)
+  const week = d.week || [];
+  const weekSum = week.reduce((a, b) => a + (b.seconds || 0), 0);
+  $("weekTotalChip").textContent = fmtDur(weekSum);
+  const selIdx = week.findIndex((w) => w.date === state.date);
+  renderTrend($("weekChart"), week.map((w) => w.seconds), selIdx, 0, (idx) => {
+    if (week[idx]) {
+      state.date = week[idx].date;
+      loadOverview();
+    }
+  });
+  $("weekLabels").innerHTML = week.map((w, i) =>
+    `<span class="${i === selIdx ? "sel" : ""}">${w.date.slice(5)}</span>`
+  ).join("");
+
+  // Apps View
+  renderAppsView();
+
+  // Pages View
+  renderPagesView();
+
+  // Tokens View
+  renderTokensView(nowHour);
+}
+
+function renderAppList(container, apps, totalSec, onClick) {
+  if (!apps.length) {
+    container.innerHTML = `<div class="empty"><span>暂无应用记录</span></div>`;
+    return;
+  }
+  const maxSec = Math.max(...apps.map((a) => a.seconds), 1);
+  container.innerHTML = apps.map((a) => {
+    const pct = totalSec > 0 ? Math.round((a.seconds / totalSec) * 100) : 0;
+    const barW = Math.max(4, Math.round((a.seconds / maxSec) * 100));
+    const sel = state.selectedApp === a.app && container.id === "allApps" ? " selected" : "";
+    return `<div class="rank-row${sel}" data-app="${esc(a.app)}">
+      <img class="app-ico" src="${iconUrl(a.app)}" alt="" loading="lazy" />
+      <div class="rank-mid">
+        <div class="rank-top">
+          <span class="rank-name">${esc(a.display_name)}</span>
+          <span class="rank-cat">${esc(a.category)}</span>
+        </div>
+        <div class="meter"><div class="meter-fill" style="width:${barW}%"></div></div>
+      </div>
+      <div class="rank-right">
+        <div class="rank-dur">${fmtDur(a.seconds)}</div>
+        <div class="rank-pct">${pct}%</div>
+      </div>
+    </div>`;
+  }).join("");
+
+  container.querySelectorAll(".rank-row").forEach((row) => {
+    row.addEventListener("click", () => onClick(row.dataset.app));
+  });
+}
+
+function renderAppsView() {
+  const d = state.data;
+  if (!d) return;
+  const q = state.appFilter.trim().toLowerCase();
+  const filtered = q
+    ? d.apps.filter((a) => a.display_name.toLowerCase().includes(q) || a.app.toLowerCase().includes(q) || a.category.toLowerCase().includes(q))
+    : d.apps;
+  if (!state.selectedApp && filtered[0]) {
+    state.selectedApp = filtered[0].app;
+  }
+  renderAppList($("allApps"), filtered, d.snapshot.active_seconds, (appId) => {
+    state.selectedApp = appId;
+    renderAppsView();
+    loadAppTitles(appId);
+  });
+  if (state.view === "apps" && state.selectedApp) {
+    loadAppTitles(state.selectedApp);
+  }
+}
+
+function renderPagesView() {
+  const web = state.data?.web;
+  $("webTotalChip").textContent = fmtDur(web?.total_seconds || 0);
+  const domains = web?.domains || [];
+  const pages = web?.pages || [];
+  $("webPageCount").textContent = `${pages.length} 页`;
+
+  if (!domains.length) {
+    $("webDomains").innerHTML = `<div class="empty"><span>暂无网页站点记录</span></div>`;
+  } else {
+    const maxS = Math.max(...domains.map((x) => x.seconds), 1);
+    $("webDomains").innerHTML = domains.slice(0, 15).map((dm) => {
+      const barW = Math.max(4, Math.round((dm.seconds / maxS) * 100));
+      const ch = (dm.domain[0] || "W").toUpperCase();
+      return `<div class="rank-row">
+        <div class="app-ico" style="display:grid;place-items:center;font-weight:700;color:var(--turq-bright);background:var(--turq-soft)">${esc(ch)}</div>
+        <div class="rank-mid">
+          <div class="rank-top">
+            <span class="rank-name">${esc(dm.domain)}</span>
+            <span class="rank-cat">${dm.visits}×</span>
+          </div>
+          <div class="meter"><div class="meter-fill" style="width:${barW}%"></div></div>
+        </div>
+        <div class="rank-right"><div class="rank-dur">${fmtDur(dm.seconds)}</div></div>
+      </div>`;
+    }).join("");
+  }
+
+  if (!pages.length) {
+    $("webPages").innerHTML = `<div class="empty"><span>暂无页面浏览记录</span></div>`;
+  } else {
+    $("webPages").innerHTML = pages.slice(0, 30).map((p) =>
+      `<div class="sub-row">
+        <div style="min-width:0">
+          <div class="sub-title" title="${esc(p.title)}">${esc(p.title)}</div>
+          <div class="sub-meta" title="${esc(p.url)}">${esc(p.domain)} · ${esc(p.url)}</div>
+        </div>
+        <div class="sub-val">${fmtDur(p.seconds)}</div>
+      </div>`
+    ).join("");
+  }
+}
+
+function renderTokensView(nowHour) {
+  const tok = state.data?.tokens;
+  if (!tok || !tok.available) {
+    $("tokTotal").textContent = "—";
+    $("tokReq").textContent = tok?.error || "未连接 Magpie";
+    $("tokIn").textContent = "—";
+    $("tokOut").textContent = "—";
+    $("tokCache").textContent = "—";
+    $("tokSource").textContent = tok?.source || "magpie";
+    $("tokModels").innerHTML = `<div class="empty"><span>${esc(tok?.error || "暂无 Token 数据")}</span></div>`;
+    $("tokAgents").innerHTML = "";
+    return;
+  }
+
+  $("tokTotal").textContent = fmtTok(tok.total_tokens);
+  $("tokReq").textContent = `${tok.requests} 次请求`;
+  $("tokIn").textContent = fmtTok(tok.input_tokens);
+  $("tokOut").textContent = fmtTok(tok.output_tokens);
+  $("tokCache").textContent = fmtTok((tok.cache_read_tokens || 0) + (tok.cache_write_tokens || 0));
+  $("tokSource").textContent = tok.source;
+
+  const hourly = tok.hourly_tokens || new Array(24).fill(0);
+  let pHr = 0, pVal = 0;
+  hourly.forEach((v, i) => { if (v > pVal) { pVal = v; pHr = i; } });
+  $("tokPeakChip").textContent = pVal > 0 ? `${String(pHr).padStart(2, "0")}:00 · ${fmtTok(pVal)}` : "—";
+  renderHourly($("tokHourlyChart"), $("tokHourlyTip"), hourly, nowHour, 1);
+
+  const days = tok.recent_days || [];
+  const wSum = days.reduce((a, b) => a + (b.total_tokens || 0), 0);
+  $("tokWeekChip").textContent = fmtTok(wSum);
+  const selIdx = days.findIndex((x) => x.date === state.date);
+  renderTrend($("tokWeekChart"), days.map((x) => x.total_tokens), selIdx, 1, (idx) => {
+    if (days[idx]) {
+      state.date = days[idx].date;
+      loadOverview();
+    }
+  });
+  $("tokWeekLabels").innerHTML = days.map((x, i) =>
+    `<span class="${i === selIdx ? "sel" : ""}">${x.date.slice(5)}</span>`
+  ).join("");
+
+  const models = tok.models || [];
+  $("tokModelCount").textContent = `${models.length} 模型`;
+  $("tokModels").innerHTML = models.length
+    ? models.map((m) =>
+        `<div class="sub-row">
+          <div style="min-width:0">
+            <div class="sub-title">${esc(m.model)}</div>
+            <div class="sub-meta">${esc(m.provider)} · ${m.requests} req · in ${fmtTok(m.input_tokens)} / out ${fmtTok(m.output_tokens)}</div>
+          </div>
+          <div class="sub-val">${fmtTok(m.total_tokens)}</div>
+        </div>`
+      ).join("")
+    : `<div class="empty"><span>当日无模型调用</span></div>`;
+
+  const agents = tok.agents || [];
+  $("tokAgents").innerHTML = agents.length
+    ? agents.map((a) =>
+        `<div class="sub-row">
+          <div style="min-width:0">
+            <div class="sub-title">${esc(a.agent)}</div>
+            <div class="sub-meta">${a.requests} 次请求</div>
+          </div>
+          <div class="sub-val">${fmtTok(a.total_tokens)}</div>
+        </div>`
+      ).join("")
+    : `<div class="empty"><span>暂无客户端统计</span></div>`;
+}
+
+// Wire events
+document.querySelectorAll(".nav-btn").forEach((b) => {
+  b.addEventListener("click", () => switchView(b.dataset.view));
+});
+document.querySelectorAll(".kpi[data-jump]").forEach((k) => {
+  k.addEventListener("click", () => switchView(k.dataset.jump));
+});
+$("prevDay").addEventListener("click", () => { state.date = shiftDate(state.date, -1); loadOverview(); });
+$("nextDay").addEventListener("click", () => { state.date = shiftDate(state.date, 1); loadOverview(); });
+$("todayBtn").addEventListener("click", () => { state.date = localIsoDate(new Date()); loadOverview(); });
+$("dateLabel").addEventListener("click", () => {
+  const inp = $("dateInput");
+  if (inp.showPicker) inp.showPicker();
+});
+$("dateInput").addEventListener("change", (e) => {
+  if (e.target.value) {
+    state.date = e.target.value;
+    loadOverview();
+  }
+});
+$("refreshBtn").addEventListener("click", () => loadOverview(true));
+$("appSearch").addEventListener("input", (e) => {
+  state.appFilter = e.target.value;
+  renderAppsView();
+});
+
+// Keyboard shortcuts
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "ArrowLeft") { state.date = shiftDate(state.date, -1); loadOverview(); }
+  else if (e.key === "ArrowRight") { state.date = shiftDate(state.date, 1); loadOverview(); }
+  else if (e.key === "t") { state.date = localIsoDate(new Date()); loadOverview(); }
+  else if (e.key === "r") { loadOverview(true); }
+  else if (e.key === "1") switchView("overview");
+  else if (e.key === "2") switchView("apps");
+  else if (e.key === "3") switchView("pages");
+  else if (e.key === "4") switchView("tokens");
+  else if (e.key === "5") switchView("timeline");
+});
+
+// Boot
+await initWasm();
+await loadOverview();
+setInterval(() => {
+  if (!document.hidden && state.date === localIsoDate(new Date())) {
+    loadOverview(false);
+  }
+}, 15000);
+</script>
+</body>
+</html>
