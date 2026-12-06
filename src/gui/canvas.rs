@@ -443,6 +443,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    #[cfg(test)]
     pub fn new(logical_width: u32, logical_height: u32) -> Self {
         Self::new_scaled(logical_width, logical_height, 1.0)
     }
@@ -970,6 +971,33 @@ impl Canvas {
     pub fn draw_icon_close(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
         self.stroke_line(cx - r, cy - r, cx + r, cy + r, 1.9, color);
         self.stroke_line(cx + r, cy - r, cx - r, cy + r, 1.9, color);
+    }
+
+    pub fn draw_icon_pulse(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        let pts = [
+            (cx - r, cy),
+            (cx - r * 0.45, cy),
+            (cx - r * 0.2, cy - r * 0.72),
+            (cx + r * 0.15, cy + r * 0.65),
+            (cx + r * 0.42, cy),
+            (cx + r, cy),
+        ];
+        self.draw_polyline(&pts, 1.9, color);
+    }
+
+    pub fn draw_checkbox(&mut self, rect: Rect, checked: bool, color: Color) {
+        if checked {
+            self.fill_rrect(rect, 6.0, color);
+            let pts = [
+                (rect.x + rect.w * 0.24, rect.y + rect.h * 0.52),
+                (rect.x + rect.w * 0.44, rect.y + rect.h * 0.72),
+                (rect.x + rect.w * 0.78, rect.y + rect.h * 0.30),
+            ];
+            self.draw_polyline(&pts, 2.0, bg_base());
+        } else {
+            self.fill_rrect(rect, 6.0, rgba(148, 168, 190, 18));
+            self.stroke_rrect(rect, 6.0, 1.2, rgba(148, 168, 190, 75));
+        }
     }
 }
 

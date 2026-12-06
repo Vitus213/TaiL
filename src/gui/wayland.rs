@@ -43,6 +43,7 @@ pub const KEY_2: u32 = 3;
 pub const KEY_3: u32 = 4;
 pub const KEY_4: u32 = 5;
 pub const KEY_5: u32 = 6;
+pub const KEY_6: u32 = 7;
 pub const KEY_R: u32 = 19;
 pub const KEY_T: u32 = 20;
 pub const KEY_Q: u32 = 16;

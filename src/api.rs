@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::model::{
-    AppUsage, DayUsage, Snapshot, TimelineBlock, TitleUsage, WebDomainUsage, WebPageUsage,
-    WebSummary,
+    AppUsage, AwHealth, DayUsage, FocusStats, Snapshot, TimelineBlock, TitleUsage, WatcherHealth,
+    WebDomainUsage, WebPageUsage, WebSummary,
 };
 
 const PAGE_SIZE: usize = 512;
@@ -36,10 +36,19 @@ pub struct Client {
 #[derive(Deserialize)]
 struct Bucket {
     hostname: String,
+    #[serde(default)]
+    client: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    metadata: Option<BucketMetadata>,
 }
 
+#[derive(Deserialize)]
+struct BucketMetadata {
+    #[serde(default)]
+    end: Option<DateTime<Utc>>,
+}
 #[derive(Debug, Deserialize)]
 struct Event {
     #[serde(default)]
@@ -59,6 +68,10 @@ struct EventData {
     status: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    audible: Option<bool>,
+    #[serde(default, rename = "tabCount")]
+    tab_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -428,6 +441,8 @@ impl Client {
         let Some(web_bucket) = web_buckets.into_iter().next() else {
             return Ok(WebSummary {
                 total_seconds: 0.0,
+                audible_seconds: 0.0,
+                max_tabs: 0,
                 domains: Vec::new(),
                 pages: Vec::new(),
                 bucket: None,
@@ -440,6 +455,8 @@ impl Client {
         if start >= end {
             return Ok(WebSummary {
                 total_seconds: 0.0,
+                audible_seconds: 0.0,
+                max_tabs: 0,
                 domains: Vec::new(),
                 pages: Vec::new(),
                 bucket: Some(web_bucket),
@@ -454,8 +471,13 @@ impl Client {
         let mut domain_map: HashMap<String, (f64, usize)> = HashMap::new();
         let mut page_map: HashMap<(String, String), (String, f64, usize)> = HashMap::new();
         let mut total_seconds = 0.0_f64;
+        let mut audible_seconds = 0.0_f64;
+        let mut max_tabs = 0_u32;
 
         for event in events {
+            if let Some(tc) = event.data.tab_count {
+                max_tabs = max_tabs.max(tc);
+            }
             let Some(url) = event.data.url.as_deref().filter(|u| !u.is_empty()) else {
                 continue;
             };
@@ -478,6 +500,9 @@ impl Client {
                 .unwrap_or(url)
                 .to_owned();
             total_seconds += secs;
+            if event.data.audible == Some(true) {
+                audible_seconds += secs;
+            }
             let d_entry = domain_map.entry(domain.clone()).or_insert((0.0, 0));
             d_entry.0 += secs;
             d_entry.1 += 1;
@@ -492,7 +517,6 @@ impl Client {
             p_entry.1 += secs;
             p_entry.2 += 1;
         }
-
         let mut domains: Vec<WebDomainUsage> = domain_map
             .into_iter()
             .map(|(domain, (seconds, visits))| WebDomainUsage {
@@ -527,10 +551,105 @@ impl Client {
 
         Ok(WebSummary {
             total_seconds,
+            audible_seconds,
+            max_tabs,
             domains,
             pages: pages_vec,
             bucket: Some(web_bucket),
         })
+    }
+
+    /// Inspects ActivityWatch server liveness and every installed watcher/plugin bucket's
+    /// last heartbeat age so users can immediately see whether AW and each plugin are alive.
+    pub fn aw_health(&self) -> AwHealth {
+        #[derive(Deserialize)]
+        struct Info {
+            version: String,
+            hostname: String,
+        }
+        let info: Result<Info> = self.get("/info");
+        let Ok(info) = info else {
+            return AwHealth {
+                server_online: false,
+                server_version: None,
+                server_hostname: None,
+                error: info.err().map(|e| format!("{e:#}")),
+                watchers: Vec::new(),
+            };
+        };
+
+        let now = Utc::now();
+        let buckets: HashMap<String, Bucket> = self.get("/buckets/").unwrap_or_default();
+        let mut watchers: Vec<WatcherHealth> = buckets
+            .into_iter()
+            .map(|(id, b)| {
+                let end_ts = b.metadata.and_then(|m| m.end).or_else(|| {
+                    self.latest(&id, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|ev| event_end(&ev).ok())
+                });
+                let age = end_ts.map(|ts| (now - ts).num_seconds().max(0));
+                let state = classify_heartbeat_age(age).to_owned();
+                WatcherHealth {
+                    id,
+                    client: if b.client.is_empty() {
+                        "unknown".to_owned()
+                    } else {
+                        b.client
+                    },
+                    kind: b.kind,
+                    hostname: b.hostname,
+                    age_seconds: age,
+                    state,
+                }
+            })
+            .collect();
+        watchers.sort_unstable_by(|a, b| {
+            a.age_seconds
+                .unwrap_or(i64::MAX)
+                .cmp(&b.age_seconds.unwrap_or(i64::MAX))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        AwHealth {
+            server_online: true,
+            server_version: Some(info.version),
+            server_hostname: Some(info.hostname),
+            error: None,
+            watchers,
+        }
+    }
+
+    /// Computes focus depth metrics from timeline blocks: longest continuous streak,
+    /// total app switches, and focus session count.
+    pub fn compute_focus_stats(blocks: &[TimelineBlock]) -> FocusStats {
+        let mut longest = 0.0_f64;
+        let mut cur_streak = 0.0_f64;
+        let mut prev_end: Option<f64> = None;
+        let mut sessions = 0_usize;
+
+        for b in blocks {
+            if let Some(pe) = prev_end {
+                if b.start_epoch - pe <= 180.0 {
+                    cur_streak += b.seconds;
+                } else {
+                    longest = longest.max(cur_streak);
+                    cur_streak = b.seconds;
+                    sessions += 1;
+                }
+            } else {
+                cur_streak = b.seconds;
+                sessions = 1;
+            }
+            prev_end = Some(b.end_epoch);
+        }
+        longest = longest.max(cur_streak);
+
+        FocusStats {
+            longest_streak_seconds: longest,
+            switch_count: blocks.len().saturating_sub(1),
+            sessions,
+        }
     }
 
     /// Chronological activity blocks for the viewed date, merging consecutive
@@ -1059,6 +1178,15 @@ fn strip_url_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
 
+pub fn classify_heartbeat_age(age_seconds: Option<i64>) -> &'static str {
+    match age_seconds {
+        Some(a) if a <= 60 => "online",
+        Some(a) if a <= 300 => "stale",
+        Some(a) if a <= 3600 => "idle",
+        _ => "offline",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,6 +1201,8 @@ mod tests {
                 title: None,
                 status: status.map(str::to_owned),
                 url: None,
+                audible: None,
+                tab_count: None,
             },
         }
     }
@@ -1096,6 +1226,43 @@ mod tests {
         let totals = totals(&windows, &afk, 0, 20);
         assert_eq!(seconds(totals.apps["editor"]), 5);
         assert_eq!(seconds(totals.idle), 4);
+    }
+
+    #[test]
+    fn heartbeat_age_classification_and_focus_stats_work() {
+        assert_eq!(classify_heartbeat_age(Some(5)), "online");
+        assert_eq!(classify_heartbeat_age(Some(120)), "stale");
+        assert_eq!(classify_heartbeat_age(Some(900)), "idle");
+        assert_eq!(classify_heartbeat_age(Some(7200)), "offline");
+        assert_eq!(classify_heartbeat_age(None), "offline");
+
+        let blocks = vec![
+            TimelineBlock {
+                start_epoch: 0.0,
+                end_epoch: 600.0,
+                seconds: 600.0,
+                app: "tern".into(),
+                title: String::new(),
+            },
+            TimelineBlock {
+                start_epoch: 620.0,
+                end_epoch: 1220.0,
+                seconds: 600.0,
+                app: "zen".into(),
+                title: String::new(),
+            },
+            TimelineBlock {
+                start_epoch: 2000.0,
+                end_epoch: 2300.0,
+                seconds: 300.0,
+                app: "slack".into(),
+                title: String::new(),
+            },
+        ];
+        let stats = Client::compute_focus_stats(&blocks);
+        assert_eq!(stats.sessions, 2);
+        assert_eq!(stats.switch_count, 2);
+        assert!((stats.longest_streak_seconds - 1200.0).abs() < 0.1);
     }
 
     #[test]

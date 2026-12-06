@@ -18,8 +18,9 @@ use serde::Serialize;
 use crate::api::Client;
 use crate::icons::{AppMeta, IconResolver};
 use crate::magpie::{MagpieClient, MagpieConfig};
-use crate::model::{DayUsage, Snapshot, TimelineBlock, TitleUsage, TokenSummary, WebSummary};
-
+use crate::model::{
+    AwHealth, DayUsage, Snapshot, TimelineBlock, TitleUsage, TokenSummary, WebSummary,
+};
 const INDEX_HTML: &str = include_str!("web/index.html");
 const CHARTS_WASM: &[u8] = include_bytes!("web/charts.wasm");
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2dd4bf"/><stop offset="100%" stop-color="#0d9488"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="#0e1726"/><circle cx="32" cy="32" r="21" fill="none" stroke="url(#g)" stroke-width="5"/><path d="M32 19v13l9 6" fill="none" stroke="#5eead4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -101,8 +102,8 @@ struct BarSummaryPayload {
     tokens_today: u64,
     tokens_available: bool,
     requests_today: u64,
+    aw: AwHealth,
 }
-
 pub fn run(config: ServerConfig) -> Result<()> {
     let listener =
         TcpListener::bind(&config.listen).with_context(|| format!("无法监听 {}", config.listen))?;
@@ -336,6 +337,8 @@ fn build_overview(
     let week = client.recent_days(date, days).unwrap_or_default();
     let web = client.web_summary(date, 40).unwrap_or(WebSummary {
         total_seconds: 0.0,
+        audible_seconds: 0.0,
+        max_tabs: 0,
         domains: Vec::new(),
         pages: Vec::new(),
         bucket: None,
@@ -394,7 +397,9 @@ fn build_overview(
 fn build_bar_summary(state: &AppState, date: NaiveDate) -> Result<BarSummaryPayload> {
     let client = Client::new(&state.aw_url, &state.host)?;
     let snapshot = client.snapshot(date)?;
-    let tokens = state.magpie.summary(date, false);
+    let aw = client.aw_health();
+    // Never block the top bar on SSH to j1900; returns cached tokens immediately & refreshes in bg.
+    let tokens = state.magpie.summary_nonblocking(date);
     let current_name = snapshot
         .current_app
         .as_deref()
@@ -427,6 +432,7 @@ fn build_bar_summary(state: &AppState, date: NaiveDate) -> Result<BarSummaryPayl
         tokens_today: tokens.total_tokens,
         tokens_available: tokens.available,
         requests_today: tokens.requests,
+        aw,
     })
 }
 

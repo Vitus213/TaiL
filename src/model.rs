@@ -54,6 +54,8 @@ pub struct WebPageUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebSummary {
     pub total_seconds: f64,
+    pub audible_seconds: f64,
+    pub max_tabs: u32,
     pub domains: Vec<WebDomainUsage>,
     pub pages: Vec<WebPageUsage>,
     pub bucket: Option<String>,
@@ -110,6 +112,34 @@ pub struct TokenSummary {
     pub models: Vec<TokenModelUsage>,
     pub agents: Vec<TokenAgentUsage>,
     pub recent_days: Vec<TokenDayUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatcherHealth {
+    pub id: String,
+    pub client: String,
+    pub kind: String,
+    pub hostname: String,
+    /// Seconds since the last heartbeat/event end; None if bucket has no events.
+    pub age_seconds: Option<i64>,
+    /// `"online"` (<= 60s), `"stale"` (<= 300s), `"idle"` (<= 3600s), `"offline"` (> 3600s or empty).
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AwHealth {
+    pub server_online: bool,
+    pub server_version: Option<String>,
+    pub server_hostname: Option<String>,
+    pub error: Option<String>,
+    pub watchers: Vec<WatcherHealth>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FocusStats {
+    pub longest_streak_seconds: f64,
+    pub switch_count: usize,
+    pub sessions: usize,
 }
 
 /// 紧凑 token 数：`842`、`12.4K`、`3.18M`。

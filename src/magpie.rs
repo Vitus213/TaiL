@@ -4,9 +4,10 @@
 //! and aggregates daily / hourly / per-model / per-agent / 7-day token statistics,
 //! with a short in-memory TTL cache so frequent dashboard refreshes stay instant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
@@ -67,17 +68,85 @@ struct CachedSummary {
     summary: TokenSummary,
 }
 
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<String, CachedSummary>,
+    in_flight: HashSet<String>,
+}
+
+#[derive(Clone)]
 pub struct MagpieClient {
     config: MagpieConfig,
-    cache: Mutex<HashMap<String, CachedSummary>>,
+    cache: Arc<Mutex<CacheState>>,
 }
 
 impl MagpieClient {
     pub fn new(config: MagpieConfig) -> Self {
         Self {
             config,
-            cache: Mutex::new(HashMap::new()),
+            cache: Arc::new(Mutex::new(CacheState::default())),
         }
+    }
+
+    /// Non-blocking cache lookup for latency-sensitive endpoints like `/api/bar`.
+    /// Immediately returns the latest cached summary (even if stale) and kicks off
+    /// at most one background refresh thread when TTL has expired.
+    pub fn summary_nonblocking(&self, date: NaiveDate) -> TokenSummary {
+        let date_str = date.to_string();
+        if !self.config.enabled {
+            return unavailable_summary(
+                &date_str,
+                &self.config.source_label(),
+                "已禁用 Magpie 采集",
+            );
+        }
+
+        let (cached, needs_refresh) = {
+            let mut state = match self.cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let existing = state
+                .entries
+                .get(&date_str)
+                .map(|e| (e.summary.clone(), e.fetched_at.elapsed() >= CACHE_TTL));
+            let stale = existing.as_ref().map(|(_, s)| *s).unwrap_or(true);
+            let start_bg = stale && state.in_flight.insert(date_str.clone());
+            (existing.map(|(s, _)| s), start_bg)
+        };
+
+        if needs_refresh {
+            let client = self.clone();
+            thread::spawn(move || {
+                let fresh = match client.fetch_summary(date) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        unavailable_summary(&date.to_string(), &client.config.source_label(), &err)
+                    }
+                };
+                let key = date.to_string();
+                let mut state = match client.cache.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                state.in_flight.remove(&key);
+                let keep_old = !fresh.available
+                    && state.entries.get(&key).is_some_and(|e| e.summary.available);
+                if !keep_old {
+                    state.entries.insert(
+                        key,
+                        CachedSummary {
+                            fetched_at: Instant::now(),
+                            summary: fresh,
+                        },
+                    );
+                }
+            });
+        }
+
+        cached.unwrap_or_else(|| {
+            unavailable_summary(&date_str, &self.config.source_label(), "正在同步 Magpie...")
+        })
     }
 
     pub fn summary(&self, date: NaiveDate, force_refresh: bool) -> TokenSummary {
@@ -91,8 +160,8 @@ impl MagpieClient {
         }
 
         if !force_refresh
-            && let Ok(cache) = self.cache.lock()
-            && let Some(entry) = cache.get(&date_str)
+            && let Ok(state) = self.cache.lock()
+            && let Some(entry) = state.entries.get(&date_str)
             && entry.fetched_at.elapsed() < CACHE_TTL
         {
             return entry.summary.clone();
@@ -103,8 +172,8 @@ impl MagpieClient {
             Err(err) => unavailable_summary(&date_str, &self.config.source_label(), &err),
         };
 
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(
+        if let Ok(mut state) = self.cache.lock() {
+            state.entries.insert(
                 date_str,
                 CachedSummary {
                     fetched_at: Instant::now(),
@@ -114,7 +183,6 @@ impl MagpieClient {
         }
         summary
     }
-
     fn fetch_summary(&self, date: NaiveDate) -> Result<TokenSummary, String> {
         let dates: Vec<String> = (0..7)
             .rev()

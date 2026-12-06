@@ -46,11 +46,13 @@ if curl -sf --max-time 2 http://127.0.0.1:5600/api/0/info >/dev/null 2>&1; then
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
-for k in ("date", "status", "active_seconds", "idle_seconds", "top_apps"):
+for k in ("date", "status", "active_seconds", "idle_seconds", "top_apps", "aw"):
     assert k in d, f"missing key {k}"
 assert isinstance(d["top_apps"], list), "top_apps must be list"
+assert d["aw"].get("server_online") is True, "AW server should report online"
+assert isinstance(d["aw"].get("watchers"), list) and len(d["aw"]["watchers"]) >= 1, "AW watchers missing"
 ' "$STATUS_JSON"
-  pass "tailctl status --json schema & top_apps"
+  pass "tailctl status --json schema, top_apps & AW heartbeats"
 
   "$BIN" donut --out "$TMP_DIR/donut.png" --size 136
   python3 -c '

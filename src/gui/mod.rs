@@ -17,21 +17,21 @@ use anyhow::Result;
 use chrono::{Local, NaiveDate, Timelike};
 
 use crate::api::Client;
+use crate::categories::CategoryConfig;
 use crate::gui::canvas::{
-    Canvas, FontEngine, IconCache, Rect, border, border_hi, cat_color, cyan, emerald, fg, fg_2,
-    fg_3, indigo, rgba, surface_hover, turq, turq_bright, turq_deep, turq_soft,
+    Canvas, FontEngine, IconCache, Rect, amber, border, border_hi, cat_color, cyan, emerald, fg,
+    fg_2, fg_3, indigo, rgba, rose, surface_hover, turq, turq_bright, turq_deep, turq_soft,
 };
 use crate::gui::wayland::{
-    BTN_LEFT, InputEvent, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_ESC, KEY_LEFT, KEY_Q, KEY_R,
-    KEY_RIGHT, KEY_T, WaylandWindow,
+    BTN_LEFT, InputEvent, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_ESC, KEY_LEFT, KEY_Q,
+    KEY_R, KEY_RIGHT, KEY_T, WaylandWindow,
 };
 use crate::icons::AppMeta;
 use crate::magpie::{MagpieClient, MagpieConfig};
 use crate::model::{
-    DayUsage, Snapshot, TimelineBlock, TitleUsage, TokenSummary, WebSummary, format_duration,
-    format_tokens,
+    AwHealth, DayUsage, FocusStats, Snapshot, TimelineBlock, TitleUsage, TokenSummary, WebSummary,
+    format_duration, format_tokens,
 };
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Overview,
@@ -39,8 +39,8 @@ enum View {
     Pages,
     Tokens,
     Timeline,
+    Manage,
 }
-
 #[derive(Clone)]
 struct EnrichedApp {
     app: String,
@@ -65,10 +65,11 @@ struct DashboardData {
     web: WebSummary,
     tokens: TokenSummary,
     timeline: Vec<TimelineBlock>,
+    focus: FocusStats,
+    aw: AwHealth,
     titles: HashMap<String, Vec<TitleUsage>>,
     current_meta: Option<AppMeta>,
 }
-
 enum LoadReq {
     FetchAll { date: NaiveDate, force_tokens: bool },
     FetchTitles { date: NaiveDate, app: String },
@@ -94,9 +95,11 @@ enum HitAction {
     SelectApp(String),
     JumpApp(String),
     PickDate(NaiveDate),
+    SelectGroup(String),
+    ToggleAppGroup { app: String, group: String },
+    RecommendCategories,
     Close,
 }
-
 struct HitBox {
     rect: Rect,
     action: HitAction,
@@ -112,6 +115,8 @@ struct GuiApp {
     date: NaiveDate,
     data: Option<DashboardData>,
     selected_app: Option<String>,
+    selected_group: String,
+    cat_config: CategoryConfig,
     loading: bool,
     error: Option<String>,
     scroll_y: f32,
@@ -129,7 +134,6 @@ struct GuiApp {
     req_tx: Sender<LoadReq>,
     resp_rx: Receiver<LoadResp>,
 }
-
 pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<()> {
     let mut window = WaylandWindow::open("TaiL", "tail-dashboard", 1220, 800)?;
     let (w, h) = window.size();
@@ -140,11 +144,19 @@ pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<
     spawn_worker(aw_url, host, magpie_host, req_rx, resp_tx);
 
     let today = Local::now().date_naive();
+    let cat_config = CategoryConfig::load();
+    let selected_group = cat_config
+        .groups
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "开发".to_owned());
     let mut app = GuiApp {
         view: View::Overview,
         date: today,
         data: None,
         selected_app: None,
+        selected_group,
+        cat_config,
         loading: true,
         error: None,
         scroll_y: 0.0,
@@ -162,7 +174,6 @@ pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<
         req_tx,
         resp_rx,
     };
-
     app.request_all(false);
 
     let mut dirty = true;
@@ -286,6 +297,7 @@ pub fn run(aw_url: String, host: String, magpie_host: Option<String>) -> Result<
                         KEY_3 => app.switch_view(View::Pages),
                         KEY_4 => app.switch_view(View::Tokens),
                         KEY_5 => app.switch_view(View::Timeline),
+                        KEY_6 => app.switch_view(View::Manage),
                         KEY_LEFT => app.shift_date(-1),
                         KEY_RIGHT => app.shift_date(1),
                         KEY_T => {
@@ -325,10 +337,18 @@ pub fn render_snapshot_png(
 
     let (req_tx, _req_rx) = mpsc::channel();
     let (_resp_tx, resp_rx) = mpsc::channel();
+    let cat_config = CategoryConfig::load();
+    let selected_group = cat_config
+        .groups
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "开发".to_owned());
     let mut app = GuiApp {
         view: View::Overview,
         date: today,
         selected_app: data.apps.first().map(|a| a.app.clone()),
+        selected_group,
+        cat_config,
         data: Some(data),
         loading: false,
         error: None,
@@ -347,7 +367,6 @@ pub fn render_snapshot_png(
         req_tx,
         resp_rx,
     };
-
     let mut canvas = Canvas::new_scaled(1220, 800, 1.25);
     app.render(&mut canvas);
     canvas.pixmap.save_png(out_path)?;
@@ -473,12 +492,17 @@ fn fetch_dashboard_data(
     let week = client.recent_days(date, 7).unwrap_or_default();
     let web = client.web_summary(date, 30).unwrap_or(WebSummary {
         total_seconds: 0.0,
+        audible_seconds: 0.0,
+        max_tabs: 0,
         domains: Vec::new(),
         pages: Vec::new(),
         bucket: None,
     });
     let timeline = client.timeline_blocks(date).unwrap_or_default();
+    let focus = Client::compute_focus_stats(&timeline);
+    let aw = client.aw_health();
     let tokens = magpie.summary(date, force_tokens);
+    let cat_cfg = CategoryConfig::load();
 
     let mut cat_map: HashMap<String, f32> = HashMap::new();
     let apps: Vec<EnrichedApp> = snapshot
@@ -486,11 +510,12 @@ fn fetch_dashboard_data(
         .iter()
         .map(|a| {
             let meta = icons.resolve_meta(&a.app);
-            *cat_map.entry(meta.category.clone()).or_default() += a.seconds as f32;
+            let cat = cat_cfg.category_for(&a.app, icons);
+            *cat_map.entry(cat.clone()).or_default() += a.seconds as f32;
             EnrichedApp {
                 app: a.app.clone(),
                 display_name: meta.display_name,
-                _category: meta.category,
+                _category: cat,
                 seconds: a.seconds,
             }
         })
@@ -523,6 +548,8 @@ fn fetch_dashboard_data(
         web,
         tokens,
         timeline,
+        focus,
+        aw,
         titles,
         current_meta,
     })
@@ -609,11 +636,46 @@ impl GuiApp {
                     self.request_all(false);
                 }
             }
+            HitAction::SelectGroup(g) => {
+                self.selected_group = g;
+            }
+            HitAction::ToggleAppGroup { app, group } => {
+                self.cat_config
+                    .toggle_membership(&app, &group, self.icons.resolver());
+                let _ = self.cat_config.save();
+                self.recompute_categories();
+            }
+            HitAction::RecommendCategories => {
+                if let Some(data) = &self.data {
+                    let ids: Vec<String> = data.apps.iter().map(|a| a.app.clone()).collect();
+                    self.cat_config
+                        .apply_recommendations(&ids, self.icons.resolver());
+                    let _ = self.cat_config.save();
+                    self.recompute_categories();
+                }
+            }
             HitAction::Close => return false,
         }
         true
     }
 
+    fn recompute_categories(&mut self) {
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        let mut cat_map: HashMap<String, f32> = HashMap::new();
+        for a in &mut data.apps {
+            let cat = self.cat_config.category_for(&a.app, self.icons.resolver());
+            *cat_map.entry(cat.clone()).or_default() += a.seconds as f32;
+            a._category = cat;
+        }
+        let mut categories: Vec<CategoryUsage> = cat_map
+            .into_iter()
+            .map(|(category, seconds)| CategoryUsage { category, seconds })
+            .collect();
+        categories.sort_unstable_by(|a, b| b.seconds.total_cmp(&a.seconds));
+        data.categories = categories;
+    }
     fn ease_out(&self) -> f32 {
         let t = self.anim_t.clamp(0.0, 1.0);
         1.0 - (1.0 - t).powi(3)
@@ -653,8 +715,8 @@ impl GuiApp {
             View::Pages => self.draw_pages_view(c, stage),
             View::Tokens => self.draw_tokens_view(c, stage),
             View::Timeline => self.draw_timeline_view(c, stage),
+            View::Manage => self.draw_manage_view(c, stage),
         }
-
         // 4. Floating Hover Tooltip (if cursor is over a chart bar)
         for tip in &self.tips {
             if tip.rect.contains(self.pointer_x, self.pointer_y) {
@@ -694,15 +756,15 @@ impl GuiApp {
             View::Pages,
             View::Tokens,
             View::Timeline,
+            View::Manage,
         ];
         for (i, view) in nav_items.into_iter().enumerate() {
-            let btn = Rect::new(rail.x + 12.0, rail.y + 82.0 + i as f32 * 58.0, 48.0, 48.0);
+            let btn = Rect::new(rail.x + 12.0, rail.y + 82.0 + i as f32 * 56.0, 48.0, 48.0);
             let active = self.view == view;
             let hovered = btn.contains(self.pointer_x, self.pointer_y);
             if active {
                 c.fill_rrect(btn, 16.0, turq_soft());
                 c.stroke_rrect(btn, 16.0, 1.0, border_hi());
-                // Active indicator pill on left edge
                 c.fill_rrect(Rect::new(rail.x, btn.y + 14.0, 4.0, 20.0), 2.0, turq());
             } else if hovered {
                 c.fill_rrect(btn, 16.0, rgba(148, 163, 184, 24));
@@ -723,6 +785,7 @@ impl GuiApp {
                 View::Pages => c.draw_icon_globe(cx, cy, 8.8, ic),
                 View::Tokens => c.draw_icon_spark(cx, cy, 9.5, ic),
                 View::Timeline => c.draw_icon_timeline(cx, cy, 9.5, ic),
+                View::Manage => c.draw_icon_pulse(cx, cy, 9.5, ic),
             }
             self.hits.push(HitBox {
                 rect: btn,
@@ -1774,6 +1837,357 @@ impl GuiApp {
         }
     }
 
+    fn draw_manage_view(&mut self, c: &mut Canvas, stage: Rect) {
+        let Some(data) = self.data.clone() else {
+            self.draw_empty(c, stage, "加载中...");
+            return;
+        };
+        let gap = 14.0_f32;
+
+        // Top strip: ActivityWatch Server + Watcher Plugins Heartbeats + Focus Depth Metrics
+        let top_h = 216.0_f32;
+        let left_top_w = (stage.w - gap) * 0.60;
+        let right_top_w = stage.w - gap - left_top_w;
+
+        let aw_card = Rect::new(stage.x, stage.y, left_top_w, top_h);
+        c.draw_card(aw_card, 24.0, false);
+        let aw_chip = if data.aw.server_online {
+            format!(
+                "在线 · {}",
+                data.aw.server_version.as_deref().unwrap_or("aw-server")
+            )
+        } else {
+            "离线".to_owned()
+        };
+        self.draw_card_header(
+            c,
+            aw_card,
+            "ActivityWatch 心跳与插件",
+            &aw_chip,
+            data.aw.server_online,
+            0,
+        );
+
+        let w_area = Rect::new(
+            aw_card.x + 14.0,
+            aw_card.y + 48.0,
+            aw_card.w - 28.0,
+            aw_card.h - 58.0,
+        );
+        if data.aw.watchers.is_empty() {
+            let msg = data
+                .aw
+                .error
+                .as_deref()
+                .unwrap_or("未检测到 ActivityWatch watcher 插件");
+            self.draw_empty(c, w_area, msg);
+        } else {
+            let row_h = 44.0_f32;
+            let max_vis = (w_area.h / (row_h + 6.0)).floor() as usize;
+            for (i, w) in data.aw.watchers.iter().take(max_vis).enumerate() {
+                let rr = Rect::new(
+                    w_area.x,
+                    w_area.y + i as f32 * (row_h + 6.0),
+                    w_area.w,
+                    row_h,
+                );
+                c.fill_rrect(rr, 14.0, rgba(148, 168, 190, 12));
+                let dot_c = match w.state.as_str() {
+                    "online" => emerald(),
+                    "stale" => amber(),
+                    "idle" => cyan(),
+                    _ => rose(),
+                };
+                c.fill_circle(rr.x + 16.0, rr.y + 22.0, 4.5, dot_c);
+                let age_txt = match w.age_seconds {
+                    Some(a) if a < 60 => format!("{a}s 前"),
+                    Some(a) if a < 3600 => format!("{}m 前", a / 60),
+                    Some(a) => format!("{}h 前", a / 3600),
+                    None => "无心跳".to_owned(),
+                };
+                let state_txt = format!("{} · {}", w.state, age_txt);
+                let sw = self.fonts.measure(&state_txt, 12.0, true) + 20.0;
+                let max_tw = (rr.w - sw - 38.0).max(60.0);
+                let name_clip = self.fonts.truncate_to_width(&w.id, 12.5, true, max_tw);
+                let sub_clip = self.fonts.truncate_to_width(
+                    &format!("{} · {} ({})", w.client, w.kind, w.hostname),
+                    11.0,
+                    false,
+                    max_tw,
+                );
+                c.draw_text(
+                    &mut self.fonts,
+                    &name_clip,
+                    rr.x + 28.0,
+                    rr.y + 6.0,
+                    12.5,
+                    true,
+                    fg(),
+                );
+                c.draw_text(
+                    &mut self.fonts,
+                    &sub_clip,
+                    rr.x + 28.0,
+                    rr.y + 24.0,
+                    11.0,
+                    false,
+                    fg_3(),
+                );
+                c.draw_text_right(
+                    &mut self.fonts,
+                    &state_txt,
+                    rr.x + rr.w - 12.0,
+                    rr.y + 14.0,
+                    12.0,
+                    true,
+                    dot_c,
+                );
+            }
+        }
+
+        // Right top: Deep AW Metrics (focus streak, switches, web audible & max tabs)
+        let deep_card = Rect::new(stage.x + left_top_w + gap, stage.y, right_top_w, top_h);
+        c.draw_card(deep_card, 24.0, false);
+        self.draw_card_header(
+            c,
+            deep_card,
+            "深度指标",
+            &format!("{} 会话", data.focus.sessions),
+            false,
+            3,
+        );
+        let metrics = [
+            (
+                "最长连续专注",
+                format_duration(data.focus.longest_streak_seconds),
+                turq_bright(),
+            ),
+            (
+                "窗口切换次数",
+                format!("{} 次", data.focus.switch_count),
+                cyan(),
+            ),
+            (
+                "网页音视频时长",
+                format_duration(data.web.audible_seconds),
+                indigo(),
+            ),
+            (
+                "峰值标签页数",
+                format!("{} 页", data.web.max_tabs),
+                emerald(),
+            ),
+        ];
+        for (i, (k, v, col)) in metrics.into_iter().enumerate() {
+            let rr = Rect::new(
+                deep_card.x + 14.0,
+                deep_card.y + 48.0 + i as f32 * 38.0,
+                deep_card.w - 28.0,
+                32.0,
+            );
+            c.fill_rrect(rr, 11.0, rgba(148, 168, 190, 12));
+            c.draw_text(
+                &mut self.fonts,
+                k,
+                rr.x + 12.0,
+                rr.y + 8.5,
+                12.0,
+                false,
+                fg_2(),
+            );
+            c.draw_text_right(
+                &mut self.fonts,
+                &v,
+                rr.x + rr.w - 12.0,
+                rr.y + 8.5,
+                12.5,
+                true,
+                col,
+            );
+        }
+
+        // Bottom half: Custom Category Manager (Left: groups, Right: apps with checkboxes + Recommend button)
+        let bot_y = stage.y + top_h + gap;
+        let bot_h = (stage.y + stage.h - bot_y).max(200.0);
+        let grp_w = (stage.w - gap) * 0.30;
+        let app_w = stage.w - gap - grp_w;
+
+        let grp_card = Rect::new(stage.x, bot_y, grp_w, bot_h);
+        c.draw_card(grp_card, 24.0, false);
+        self.draw_card_header(
+            c,
+            grp_card,
+            "分组",
+            &format!("{} 组", self.cat_config.groups.len()),
+            false,
+            2,
+        );
+        let groups = self.cat_config.groups.clone();
+        for (i, g) in groups.iter().enumerate() {
+            let rr = Rect::new(
+                grp_card.x + 14.0,
+                grp_card.y + 48.0 + i as f32 * 44.0,
+                grp_card.w - 28.0,
+                38.0,
+            );
+            if rr.y + rr.h > grp_card.y + grp_card.h - 10.0 {
+                break;
+            }
+            let sel = self.selected_group == *g;
+            let hov = rr.contains(self.pointer_x, self.pointer_y);
+            c.fill_rrect(
+                rr,
+                13.0,
+                if sel {
+                    turq_soft()
+                } else if hov {
+                    surface_hover()
+                } else {
+                    rgba(148, 168, 190, 12)
+                },
+            );
+            if sel {
+                c.stroke_rrect(rr, 13.0, 1.0, border_hi());
+            }
+            c.fill_circle(rr.x + 16.0, rr.y + 19.0, 4.5, cat_color(i));
+            let cnt = data
+                .apps
+                .iter()
+                .filter(|a| {
+                    self.cat_config
+                        .is_in_group(&a.app, g, self.icons.resolver())
+                })
+                .count();
+            c.draw_text(
+                &mut self.fonts,
+                g,
+                rr.x + 28.0,
+                rr.y + 11.0,
+                13.0,
+                sel,
+                fg(),
+            );
+            c.draw_text_right(
+                &mut self.fonts,
+                &format!("{cnt}"),
+                rr.x + rr.w - 12.0,
+                rr.y + 11.0,
+                12.0,
+                true,
+                fg_2(),
+            );
+            self.hits.push(HitBox {
+                rect: rr,
+                action: HitAction::SelectGroup(g.clone()),
+            });
+        }
+
+        let chk_card = Rect::new(stage.x + grp_w + gap, bot_y, app_w, bot_h);
+        c.draw_card(chk_card, 24.0, false);
+        let hdr = format!("勾选归入「{}」", self.selected_group);
+        self.draw_card_header(c, chk_card, &hdr, "", false, 1);
+
+        let rec_label = "一键推荐";
+        let rec_w = self.fonts.measure(rec_label, 12.0, true) + 24.0;
+        let rec_btn = Rect::new(
+            chk_card.x + chk_card.w - rec_w - 16.0,
+            chk_card.y + 12.0,
+            rec_w,
+            26.0,
+        );
+        let rec_hov = rec_btn.contains(self.pointer_x, self.pointer_y);
+        c.fill_rrect(rec_btn, 13.0, if rec_hov { turq() } else { turq_soft() });
+        c.stroke_rrect(rec_btn, 13.0, 1.0, border_hi());
+        c.draw_text_centered(
+            &mut self.fonts,
+            rec_label,
+            rec_btn.x + rec_btn.w * 0.5,
+            rec_btn.y + 5.5,
+            12.0,
+            true,
+            if rec_hov {
+                canvas::bg_base()
+            } else {
+                turq_bright()
+            },
+        );
+        self.hits.push(HitBox {
+            rect: rec_btn,
+            action: HitAction::RecommendCategories,
+        });
+
+        let list_r = Rect::new(
+            chk_card.x + 14.0,
+            chk_card.y + 48.0,
+            chk_card.w - 28.0,
+            chk_card.h - 58.0,
+        );
+        let row_h = 44.0_f32;
+        let max_vis = (list_r.h / (row_h + 6.0)).floor() as usize;
+        let sel_group = self.selected_group.clone();
+        for (i, a) in data.apps.iter().take(max_vis).enumerate() {
+            let rr = Rect::new(
+                list_r.x,
+                list_r.y + i as f32 * (row_h + 6.0),
+                list_r.w,
+                row_h,
+            );
+            let checked = self
+                .cat_config
+                .is_in_group(&a.app, &sel_group, self.icons.resolver());
+            let hov = rr.contains(self.pointer_x, self.pointer_y);
+            c.fill_rrect(
+                rr,
+                14.0,
+                if checked {
+                    turq_soft()
+                } else if hov {
+                    surface_hover()
+                } else {
+                    rgba(148, 168, 190, 12)
+                },
+            );
+            let cb = Rect::new(rr.x + 12.0, rr.y + 12.0, 20.0, 20.0);
+            c.draw_checkbox(cb, checked, turq());
+            let ico_px = (24.0 * c.scale).round().max(16.0) as u32;
+            if let Some(pm) = self.icons.get_pixmap(&a.app, ico_px) {
+                c.draw_pixmap(pm, rr.x + 42.0, rr.y + 10.0);
+            }
+            let cur_cat = self.cat_config.category_for(&a.app, self.icons.resolver());
+            let rec_cat = self.icons.resolver().resolve_meta(&a.app).category;
+            let right_tag = if cur_cat == rec_cat {
+                format!("推荐: {rec_cat}")
+            } else {
+                format!("当前: {cur_cat} (推荐 {rec_cat})")
+            };
+            c.draw_text(
+                &mut self.fonts,
+                &a.display_name,
+                rr.x + 74.0,
+                rr.y + 13.0,
+                13.0,
+                true,
+                fg(),
+            );
+            c.draw_text_right(
+                &mut self.fonts,
+                &right_tag,
+                rr.x + rr.w - 14.0,
+                rr.y + 13.5,
+                11.5,
+                false,
+                fg_2(),
+            );
+            self.hits.push(HitBox {
+                rect: rr,
+                action: HitAction::ToggleAppGroup {
+                    app: a.app.clone(),
+                    group: sel_group.clone(),
+                },
+            });
+        }
+    }
+
     fn draw_card_header(
         &mut self,
         c: &mut Canvas,
@@ -2270,6 +2684,8 @@ mod tests {
                 .collect(),
             web: WebSummary {
                 total_seconds: 1500.0,
+                audible_seconds: 420.0,
+                max_tabs: 14,
                 domains: vec![WebDomainUsage {
                     domain: "github.com".to_owned(),
                     seconds: 1500.0,
@@ -2324,6 +2740,25 @@ mod tests {
                 app: "so.stencil.tern".to_owned(),
                 title: "resume".to_owned(),
             }],
+            focus: FocusStats {
+                longest_streak_seconds: 2400.0,
+                switch_count: 8,
+                sessions: 3,
+            },
+            aw: AwHealth {
+                server_online: true,
+                server_version: Some("0.13.2".to_owned()),
+                server_hostname: Some("apollo".to_owned()),
+                error: None,
+                watchers: vec![crate::model::WatcherHealth {
+                    id: "aw-watcher-window_apollo".to_owned(),
+                    client: "tailctl".to_owned(),
+                    kind: "currentwindow".to_owned(),
+                    hostname: "apollo".to_owned(),
+                    age_seconds: Some(4),
+                    state: "online".to_owned(),
+                }],
+            },
             titles,
             current_meta: Some(AppMeta {
                 app_id: "so.stencil.tern".to_owned(),
@@ -2399,6 +2834,8 @@ mod tests {
             view: View::Overview,
             date,
             selected_app: Some("so.stencil.tern".to_owned()),
+            selected_group: "开发".to_owned(),
+            cat_config: CategoryConfig::default(),
             data: Some(sample_data(date)),
             loading: false,
             error: None,
@@ -2425,15 +2862,15 @@ mod tests {
             View::Pages,
             View::Tokens,
             View::Timeline,
+            View::Manage,
         ] {
             app.view = view;
             app.render(&mut canvas);
             assert!(
-                app.hits.len() >= 9,
+                app.hits.len() >= 10,
                 "view {view:?} should register navigation + topbar hit boxes, got {}",
                 app.hits.len()
             );
-            // Verify the content stage actually painted bright text pixels (not blank cards)
             let stage_ink =
                 count_bright_text_pixels(&canvas, Rect::new(104.0, 86.0, 1100.0, 698.0));
             assert!(
@@ -2500,6 +2937,8 @@ mod tests {
             view: View::Overview,
             date,
             selected_app: Some("so.stencil.tern".to_owned()),
+            selected_group: "开发".to_owned(),
+            cat_config: CategoryConfig::default(),
             data: Some(sample_data(date)),
             loading: false,
             error: None,

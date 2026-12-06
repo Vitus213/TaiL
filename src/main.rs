@@ -1,6 +1,7 @@
 //! tailctl — niri 时间采集器 + ActivityWatch 终端看板。
 
 mod api;
+mod categories;
 mod gui;
 mod icons;
 mod magpie;
@@ -265,6 +266,7 @@ fn status(client: &api::Client, json_output: bool) -> Result<()> {
     let snap = client.snapshot(today)?;
     if json_output {
         let icons = icons::IconResolver::new();
+        let aw = client.aw_health();
         let magpie = magpie::MagpieClient::new(magpie::MagpieConfig::from_env_or_default(None));
         let tokens = magpie.summary(today, false);
         let top_apps: Vec<serde_json::Value> = snap
@@ -295,6 +297,7 @@ fn status(client: &api::Client, json_output: bool) -> Result<()> {
             "top_app": top_name,
             "top_app_seconds": snap.apps.first().map(|a| a.seconds).unwrap_or(0.0),
             "top_apps": top_apps,
+            "aw": aw,
             "tokens_today": tokens.total_tokens,
             "tokens_text": model::format_tokens(tokens.total_tokens),
             "tokens_available": tokens.available,

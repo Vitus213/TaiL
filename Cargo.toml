@@ -1,6 +1,6 @@
 [package]
 name = "tail-terminal"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "MIT"
 description = "Event-driven niri time tracking and an ActivityWatch terminal dashboard"
