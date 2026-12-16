@@ -1,15 +1,19 @@
 //! tailctl — niri 时间采集器 + ActivityWatch 终端看板。
 
-mod api;
-mod categories;
-mod gui;
-mod icons;
-mod magpie;
-mod model;
+mod domain;
+mod infra;
+mod noctalia;
+mod service;
 mod tracker;
 mod tui;
-mod update;
+mod ui;
 mod web;
+
+use domain::format_duration;
+use infra::{aw::AwClient, icons::IconResolver, update};
+use service::{DashboardService, QuotaRequest};
+use std::io::{self, Write};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
@@ -29,6 +33,11 @@ tailctl — niri 时间记录与原生 Rust Wayland 桌面仪表盘
   tailctl [tui] [--date YYYY-MM-DD] [--refresh 秒]         终端看板（默认今天）
   tailctl watch [--idle 秒]                                后台采集器（需 niri 会话）
   tailctl status [--json]                                  一次性摘要（支持 JSON 输出）
+  tailctl quota [--json] [--magpie-host HOST]              查询 Antigravity 与 Magpie 各账户额度
+    [--date YYYY-MM-DD | --passive] [--rings DIR]          指定日期只读本地，预览不启动 agy，生成额度环图时输出 JSON
+  tailctl quota --statusline                               从 agy 状态行标准输入记录额度（离线）
+  tailctl quota --use-codex-reset TARGET --confirm         消耗所选账号最先到期的 1 张重置卡（不可撤销）
+  tailctl export [--date YYYY-MM-DD] [--json]              输出应用 CSV 或完整看板 JSON（默认今天）
   tailctl --help | --version
 全局选项：
   --server URL   ActivityWatch 服务地址（默认 http://127.0.0.1:5600）
@@ -48,6 +57,20 @@ enum Command {
         idle: u32,
     },
     Status {
+        json: bool,
+    },
+    Quota {
+        request: QuotaRequest,
+        magpie_host: Option<String>,
+        rings: Option<String>,
+        json: bool,
+    },
+    QuotaStatusLine,
+    UseCodexReset {
+        target: String,
+    },
+    Export {
+        date: NaiveDate,
         json: bool,
     },
     Serve {
@@ -76,25 +99,11 @@ struct Args {
 
 impl Args {
     fn parse(argv: &[String]) -> Result<Self> {
-        let mut rest = argv;
-        let mut command: Option<&str> = None;
-        let mut server = DEFAULT_SERVER.to_string();
-        let mut host = hostname();
-        let mut date = None;
-        let mut refresh = None;
-        let mut idle = None;
-        let mut listen = None;
-        let mut magpie_host = None;
-        let mut json = false;
-        let mut check = false;
-        let mut tag = None;
-        let mut snapshot = None;
-        let mut out = None;
-        let mut size = None;
-
-        while let Some((token, tail)) = rest.split_first() {
-            rest = tail;
-            match token.as_str() {
+        let mut tokens = argv.iter().map(String::as_str);
+        let mut command = None;
+        let mut options = std::collections::HashMap::new();
+        while let Some(arg) = tokens.next() {
+            let value = match arg {
                 "--help" | "-h" => {
                     println!("{USAGE}");
                     std::process::exit(0);
@@ -103,128 +112,96 @@ impl Args {
                     println!("tailctl {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
-                "--server" => server = take_value(&mut rest, token)?,
-                "--host" => host = take_value(&mut rest, token)?,
-                "--date" => {
-                    let raw = take_value(&mut rest, token)?;
-                    date = Some(
-                        NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
-                            .with_context(|| format!("无效日期 `{raw}`，应为 YYYY-MM-DD"))?,
-                    );
+                "--json" | "--check" | "--statusline" | "--passive" | "--confirm" => "",
+                "--server" | "--host" | "--date" | "--refresh" | "--idle" | "--listen"
+                | "--magpie-host" | "--tag" | "--snapshot" | "--out" | "--size" | "--rings"
+                | "--use-codex-reset" => tokens
+                    .next()
+                    .with_context(|| format!("`{arg}` 需要一个值\n\n{USAGE}"))?,
+                _ if !arg.starts_with('-') && command.is_none() => {
+                    command = Some(arg);
+                    continue;
                 }
-                "--refresh" => {
-                    refresh =
-                        Some(parse_num::<NonZeroU64>(&take_value(&mut rest, token)?, token)?.get())
-                }
-                "--idle" => {
-                    idle =
-                        Some(parse_num::<NonZeroU32>(&take_value(&mut rest, token)?, token)?.get())
-                }
-                "--listen" => listen = Some(take_value(&mut rest, token)?),
-                "--magpie-host" => magpie_host = Some(take_value(&mut rest, token)?),
-                "--json" => json = true,
-                "--check" => check = true,
-                "--tag" => tag = Some(take_value(&mut rest, token)?),
-                "--snapshot" => snapshot = Some(take_value(&mut rest, token)?),
-                "--out" => out = Some(take_value(&mut rest, token)?),
-                "--size" => {
-                    size =
-                        Some(parse_num::<NonZeroU32>(&take_value(&mut rest, token)?, token)?.get())
-                }
-                "tui" | "gui" | "donut" | "watch" | "status" | "serve" | "open" | "update"
-                    if command.is_none() =>
-                {
-                    command = Some(token.as_str())
-                }
-                other => bail!("未知或重复的参数 `{other}`\n\n{USAGE}"),
+                _ => bail!("未知或重复的参数 `{arg}`\n\n{USAGE}"),
+            };
+            if options.insert(arg, value).is_some()
+                && matches!(arg, "--use-codex-reset" | "--confirm")
+            {
+                bail!("重复的用卡参数 `{arg}`");
             }
         }
-
-        let command = match (
-            command.unwrap_or("tui"),
-            date,
-            refresh,
-            idle,
-            listen,
-            magpie_host,
-            json,
-            check,
-            tag,
-            snapshot,
-            out,
-            size,
-        ) {
-            ("tui", date, refresh, None, None, None, false, false, None, None, None, None) => {
-                Command::Tui {
-                    date: date.unwrap_or_else(|| chrono::Local::now().date_naive()),
-                    refresh: refresh.unwrap_or(1),
+        let server = options
+            .remove("--server")
+            .unwrap_or(DEFAULT_SERVER)
+            .to_owned();
+        let host = options
+            .remove("--host")
+            .map_or_else(hostname, str::to_owned);
+        let name = command.unwrap_or("tui");
+        let mut take = |key: &str| options.remove(key);
+        let command = match name {
+            "tui" => Command::Tui {
+                date: parse_date(take("--date"))?,
+                refresh: parse_num::<NonZeroU64>(take("--refresh").unwrap_or("1"), "--refresh")?
+                    .get(),
+            },
+            "gui" => Command::Gui {
+                magpie_host: take("--magpie-host").map(str::to_owned),
+                snapshot: take("--snapshot").map(str::to_owned),
+            },
+            "donut" => Command::Donut {
+                out: take("--out")
+                    .context("`donut` 需要 `--out PATH`")?
+                    .to_owned(),
+                size: parse_num::<NonZeroU32>(take("--size").unwrap_or("160"), "--size")?.get(),
+            },
+            "watch" => Command::Watch {
+                idle: parse_num::<NonZeroU32>(take("--idle").unwrap_or("180"), "--idle")?.get(),
+            },
+            "status" => Command::Status {
+                json: take("--json").is_some(),
+            },
+            "quota" if take("--statusline").is_some() => Command::QuotaStatusLine,
+            "quota" if take("--confirm").is_some() => {
+                let target = take("--use-codex-reset")
+                    .filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .context("需要确认有效的 Codex 重置卡")?;
+                Command::UseCodexReset {
+                    target: target.to_owned(),
                 }
             }
-            ("tui", ..) => bail!("`tui` 只接受 `--date` 与 `--refresh`\n\n{USAGE}"),
-            (
-                "gui",
-                None,
-                None,
-                None,
-                None,
-                magpie_host,
-                false,
-                false,
-                None,
-                snapshot,
-                None,
-                None,
-            ) => Command::Gui {
-                magpie_host,
-                snapshot,
+            "quota" => Command::Quota {
+                request: if let Some(day) = take("--date") {
+                    QuotaRequest::History(parse_date(Some(day))?)
+                } else if take("--passive").is_some() {
+                    QuotaRequest::Preview
+                } else {
+                    QuotaRequest::Live
+                },
+                magpie_host: take("--magpie-host").map(str::to_owned),
+                rings: take("--rings").map(str::to_owned),
+                json: take("--json").is_some(),
             },
-            ("gui", ..) => bail!("`gui` 只接受 `--magpie-host` 与 `--snapshot`\n\n{USAGE}"),
-            ("donut", None, None, None, None, None, false, false, None, None, Some(out), size) => {
-                Command::Donut {
-                    out,
-                    size: size.unwrap_or(160),
-                }
-            }
-            ("donut", ..) => bail!("`donut` 需要 `--out PATH`，可选 `--size N`\n\n{USAGE}"),
-            ("watch", None, None, Some(idle), None, None, false, false, None, None, None, None) => {
-                Command::Watch { idle }
-            }
-            ("watch", None, None, None, None, None, false, false, None, None, None, None) => {
-                Command::Watch { idle: 180 }
-            }
-            ("watch", ..) => bail!("`watch` 只接受 `--idle`\n\n{USAGE}"),
-            ("status", None, None, None, None, None, json, false, None, None, None, None) => {
-                Command::Status { json }
-            }
-            ("status", ..) => bail!("`status` 只接受 `--json`\n\n{USAGE}"),
-            (
-                "serve",
-                None,
-                None,
-                None,
-                listen,
-                magpie_host,
-                false,
-                false,
-                None,
-                None,
-                None,
-                None,
-            ) => Command::Serve {
-                listen: listen.unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_owned()),
-                magpie_host,
+            "export" => Command::Export {
+                date: parse_date(take("--date"))?,
+                json: take("--json").is_some(),
             },
-            ("serve", ..) => bail!("`serve` 只接受 `--listen` 与 `--magpie-host`\n\n{USAGE}"),
-            ("open", None, None, None, None, magpie_host, false, false, None, None, None, None) => {
-                Command::Open { magpie_host }
-            }
-            ("open", ..) => bail!("`open` 只接受 `--magpie-host`\n\n{USAGE}"),
-            ("update", None, None, None, None, None, false, check, tag, None, None, None) => {
-                Command::Update { check, tag }
-            }
-            ("update", ..) => bail!("`update` 只接受 `--check` 与 `--tag`\n\n{USAGE}"),
-            _ => unreachable!("子命令已由模式限定"),
+            "serve" => Command::Serve {
+                listen: take("--listen").unwrap_or(DEFAULT_WEB_LISTEN).to_owned(),
+                magpie_host: take("--magpie-host").map(str::to_owned),
+            },
+            "open" => Command::Open {
+                magpie_host: take("--magpie-host").map(str::to_owned),
+            },
+            "update" => Command::Update {
+                check: take("--check").is_some(),
+                tag: take("--tag").map(str::to_owned),
+            },
+            _ => bail!("未知命令 `{name}`\n\n{USAGE}"),
         };
+        if let Some(flag) = options.keys().next() {
+            bail!("`{name}` 不接受 `{flag}`\n\n{USAGE}");
+        }
         Ok(Self {
             command,
             server,
@@ -233,12 +210,16 @@ impl Args {
     }
 }
 
-fn take_value(rest: &mut &[String], flag: &str) -> Result<String> {
-    let Some((value, tail)) = rest.split_first() else {
-        bail!("`{flag}` 需要一个值\n\n{USAGE}")
-    };
-    *rest = tail;
-    Ok(value.clone())
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+fn parse_date(raw: Option<&str>) -> Result<NaiveDate> {
+    match raw {
+        Some(raw) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .with_context(|| format!("无效日期 `{raw}`，应为 YYYY-MM-DD")),
+        None => Ok(today()),
+    }
 }
 
 fn parse_num<T: std::str::FromStr>(raw: &str, flag: &str) -> Result<T>
@@ -261,64 +242,75 @@ fn hostname() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-fn status(client: &api::Client, json_output: bool) -> Result<()> {
-    let today = chrono::Local::now().date_naive();
-    let snap = client.snapshot(today)?;
-    if json_output {
-        let icons = icons::IconResolver::new();
-        let aw = client.aw_health();
-        let magpie = magpie::MagpieClient::new(magpie::MagpieConfig::from_env_or_default(None));
-        let tokens = magpie.summary(today, false);
-        let top_apps: Vec<serde_json::Value> = snap
-            .apps
-            .iter()
-            .take(6)
-            .map(|a| {
-                let meta = icons.resolve_meta(&a.app);
-                serde_json::json!({
-                    "app": a.app,
-                    "name": meta.display_name,
-                    "seconds": a.seconds,
-                })
-            })
-            .collect();
-        let top_name = snap
-            .apps
-            .first()
-            .map(|a| icons.resolve_meta(&a.app).display_name);
-        let payload = serde_json::json!({
-            "date": snap.date,
-            "status": snap.status,
-            "active_seconds": snap.active_seconds,
-            "active_text": model::format_duration(snap.active_seconds),
-            "idle_seconds": snap.idle_seconds,
-            "current_app": snap.current_app,
-            "current_title": snap.current_title,
-            "top_app": top_name,
-            "top_app_seconds": snap.apps.first().map(|a| a.seconds).unwrap_or(0.0),
-            "top_apps": top_apps,
-            "aw": aw,
-            "tokens_today": tokens.total_tokens,
-            "tokens_text": model::format_tokens(tokens.total_tokens),
-            "tokens_available": tokens.available,
-            "requests_today": tokens.requests,
-        });
-        println!("{}", serde_json::to_string(&payload)?);
-        return Ok(());
-    }
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    Ok(writeln!(out)?)
+}
+
+fn status(client: &AwClient) -> Result<()> {
+    let snap = client.snapshot(today())?;
     println!("server  {}", client.health()?);
     println!("date    {}", snap.date);
     println!("status  {}", snap.status);
-    println!("active  {}", model::format_duration(snap.active_seconds));
-    println!("idle    {}", model::format_duration(snap.idle_seconds));
-    let focus = match (&snap.current_app, &snap.current_title) {
-        (Some(app), Some(title)) => format!("{app} — {title}"),
-        (Some(app), None) => app.clone(),
-        _ => "-".to_string(),
-    };
-    println!("focus   {focus}");
+    println!("active  {}", format_duration(snap.active_seconds));
+    println!("idle    {}", format_duration(snap.idle_seconds));
+    match (snap.current_app, snap.current_title) {
+        (Some(app), Some(title)) => println!("focus   {app} — {title}"),
+        (Some(app), None) => println!("focus   {app}"),
+        _ => println!("focus   -"),
+    }
     for app in snap.apps.iter().take(10) {
-        println!("{:>9}  {}", model::format_duration(app.seconds), app.app);
+        println!("{:>9}  {}", format_duration(app.seconds), app.app);
+    }
+    Ok(())
+}
+
+fn print_quota(report: &domain::quota::QuotaReport) {
+    for warning in &report.warnings {
+        eprintln!("{warning}，仅显示可用快照");
+    }
+    for (name, day) in [
+        ("Antigravity", &report.antigravity),
+        ("Magpie", &report.magpie),
+    ] {
+        let Some(day) = day else { continue };
+        println!(
+            "{name}  {} – {}  ·  {}",
+            day.first_observed_at.format("%Y-%m-%d %H:%M:%S"),
+            day.observed_at.format("%H:%M:%S %:z"),
+            day.limit_note()
+        );
+        for w in &day.windows {
+            if w.window == "balance" {
+                println!("{} · 账户余额 {}", w.group, w.remaining());
+            } else {
+                println!(
+                    "{} · {}   剩余 {}   窗口已用 {}   当日观测消耗 {}   重置 {}",
+                    w.group,
+                    w.period(),
+                    w.remaining(),
+                    w.used(),
+                    w.observed_usage(),
+                    w.reset_label()
+                );
+            }
+        }
+    }
+    println!("仅统计当日同一窗口内观测到的下降量，— 表示数据不足。各窗口独立。");
+}
+
+fn quota_statusline() -> Result<()> {
+    let input = io::read_to_string(io::stdin().lock())?;
+    if let Some(day) = DashboardService::quota_statusline(input.as_bytes())? {
+        let mut out = io::stdout().lock();
+        for (i, w) in day.windows.iter().enumerate() {
+            if i > 0 {
+                write!(out, "  ·  ")?;
+            }
+            write!(out, "{} {}", w.id, w.remaining())?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -372,40 +364,69 @@ fn open_dashboard(server: &str, host: &str, magpie_host: Option<&str>) -> Result
 }
 
 fn run(args: Args) -> Result<()> {
+    let client = || AwClient::new(&args.server, &args.host);
+    let service = |magpie_host| {
+        DashboardService::new(
+            &args.server,
+            &args.host,
+            magpie_host,
+            Arc::new(IconResolver::new()),
+        )
+    };
     match args.command {
         Command::Watch { idle } => tracker::run(&args.server, &args.host, idle),
-        Command::Tui { date, refresh } => {
-            let client = api::Client::new(&args.server, &args.host)?;
-            tui::run(client, date, refresh)
-        }
+        Command::Tui { date, refresh } => tui::run(client()?, date, refresh),
         Command::Gui {
             magpie_host,
             snapshot,
+        } => match snapshot {
+            Some(path) => ui::render_snapshot_png(service(magpie_host)?, &path),
+            None => ui::run(service(magpie_host)?),
+        },
+        Command::QuotaStatusLine => quota_statusline(),
+        Command::UseCodexReset { target } => {
+            use infra::magpie::{MagpieClient, MagpieConfig};
+            MagpieClient::new(MagpieConfig::from_env_or_default(None)).use_codex_reset(&target)?;
+            println!("已使用 1 张重置卡");
+            Ok(())
+        }
+        Command::Quota {
+            request,
+            magpie_host,
+            rings,
+            json,
         } => {
-            if let Some(path) = snapshot {
-                gui::render_snapshot_png(&args.server, &args.host, magpie_host, &path)
+            let report = service(magpie_host)?.quota(request)?;
+            if let Some(dir) = &rings {
+                ui::render_quota_rings(&report, dir)?;
+            }
+            if json || rings.is_some() {
+                print_json(&report)
             } else {
-                gui::run(args.server, args.host, magpie_host)
+                print_quota(&report);
+                Ok(())
             }
         }
-        Command::Status { json } => {
-            let client = api::Client::new(&args.server, &args.host)?;
-            status(&client, json)
+        Command::Status { json: false } => status(&client()?),
+        Command::Status { json: true } => {
+            print_json(&service(None)?.load_bar_summary(today(), true)?)
+        }
+        Command::Export { date, json: true } => {
+            print_json(&service(None)?.load_dashboard(date, 7, true, false)?)
+        }
+        Command::Export { date, json: false } => {
+            let csv = service(None)?.load_csv(date)?;
+            Ok(io::stdout().lock().write_all(csv.as_bytes())?)
         }
         Command::Serve {
             listen,
             magpie_host,
-        } => web::run(web::ServerConfig {
-            listen,
-            aw_url: args.server,
-            host: args.host,
-            magpie: magpie::MagpieConfig::from_env_or_default(magpie_host),
-        }),
+        } => web::run(listen, service(magpie_host)?),
         Command::Open { magpie_host } => {
             open_dashboard(&args.server, &args.host, magpie_host.as_deref())
         }
         Command::Update { check, tag } => update::run(check, tag.as_deref()),
-        Command::Donut { out, size } => gui::render_donut_png(&args.server, &args.host, &out, size),
+        Command::Donut { out, size } => ui::render_donut_png(&client()?, &out, size),
     }
 }
 
@@ -447,6 +468,67 @@ mod tests {
         assert!(parse(&["status", "--date", "2026-01-01"]).is_err());
         assert!(parse(&["tui", "--idle", "5"]).is_err());
         assert!(parse(&["tui", "status"]).is_err());
+    }
+
+    #[test]
+    fn export_accepts_historical_dates_and_rejects_unrelated_flags() {
+        let date = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert!(
+            matches!(parse(&["--date", "2024-02-29", "export", "--json"]), Ok(Command::Export { date: d, json: true }) if d == date)
+        );
+        assert!(matches!(
+            parse(&["export"]),
+            Ok(Command::Export { json: false, .. })
+        ));
+        assert!(parse(&["export", "--refresh", "1"]).is_err());
+        assert!(parse(&["export", "--date", "2025-02-29"]).is_err());
+    }
+
+    #[test]
+    fn quota_distinguishes_live_history_and_passive_input() {
+        assert!(matches!(
+            parse(&["quota", "--json"]),
+            Ok(Command::Quota {
+                request: QuotaRequest::Live,
+                json: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["quota", "--date", "2024-02-29"]),
+            Ok(Command::Quota {
+                request: QuotaRequest::History(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["quota", "--statusline"]),
+            Ok(Command::QuotaStatusLine)
+        ));
+        assert!(parse(&["quota", "--date", "2025-02-29"]).is_err());
+        assert!(parse(&["quota", "--statusline", "--date", "2024-02-29"]).is_err());
+        assert!(matches!(
+            parse(&["quota", "--magpie-host", "remote", "--rings", "dir", "--passive"]),
+            Ok(Command::Quota { request: QuotaRequest::Preview, magpie_host: Some(h), rings: Some(_), .. }) if h == "remote"
+        ));
+        assert!(parse(&["quota", "--statusline", "--magpie-host", "remote"]).is_err());
+        assert!(parse(&["quota", "--date", "2026-12-15", "--passive"]).is_err());
+        assert!(parse(&["status", "--statusline"]).is_err());
+    }
+
+    #[test]
+    fn quota_redemption_needs_a_target_and_explicit_confirmation() {
+        let target = "abcde01234567890";
+        assert!(matches!(
+            parse(&["quota", "--use-codex-reset", target, "--confirm"]),
+            Ok(Command::UseCodexReset { .. })
+        ));
+        assert!(parse(&["quota", "--use-codex-reset", target]).is_err());
+        assert!(parse(&["quota", "--confirm"]).is_err());
+        assert!(parse(&["quota", "--use-codex-reset", "codex", "--confirm"]).is_err());
+        for flag in ["--statusline", "--passive", "--json"] {
+            assert!(parse(&["quota", "--use-codex-reset", target, "--confirm", flag]).is_err());
+        }
     }
 
     #[test]

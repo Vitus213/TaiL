@@ -18,27 +18,62 @@ fail() { printf '  [FAIL] %s\n' "$1" >&2; exit 1; }
 echo "==> 1. Format & Unit + Visual Invariant Tests"
 cargo fmt --check
 cargo test
-pass "cargo fmt + cargo test (font, 5 views, HiDPI, donut, hit-boxes)"
+pass "cargo fmt + cargo test (font, 7 views, HiDPI, donut, hit-boxes)"
 
 echo "==> 2. Build & Dynamic Library Hygiene Check"
-if [ ! -x "$BIN" ]; then
-  cargo build --release
+if [ -z "${TAILCTL_BIN:-}" ]; then
+  cargo build --release --locked
 fi
 "$BIN" --version | grep -q '^tailctl ' || fail "--version output invalid"
 # Ensure zero heavy C GUI libraries (no GTK/Qt/WebKit/Vulkan/X11) so GitHub Releases stays portable.
-if ldd "$BIN" | grep -iE 'gtk|webkit|vulkan|xkb|xcb|fontconfig|libGL'; then
+if ldd "$BIN" | grep -iE 'gtk|libQt|webkit|vulkan|xkb|xcb|fontconfig|libGL'; then
   fail "unexpected GUI shared library dependency linked into tailctl"
 fi
 pass "portable binary ($(du -h "$BIN" | cut -f1)) with minimal libc/libm/libgcc_s deps"
 
 echo "==> 3. CLI Subcommand & Error Contract Check"
-"$BIN" --help | grep -q 'tailctl open' || fail "missing open in --help"
-"$BIN" --help | grep -q 'tailctl donut' || fail "missing donut in --help"
-"$BIN" --help | grep -q 'tailctl update' || fail "missing update in --help"
+# Read to EOF before matching so grep -q cannot close the CLI's stdout early.
+help_output=$("$BIN" --help)
+grep -q 'tailctl open' <<<"$help_output" || fail "missing open in --help"
+grep -q 'tailctl donut' <<<"$help_output" || fail "missing donut in --help"
+grep -q 'tailctl update' <<<"$help_output" || fail "missing update in --help"
 if "$BIN" donut >/dev/null 2>&1; then
   fail "donut without --out must fail"
 fi
 pass "CLI help & argument contracts"
+
+python3 - "$BIN" "$TMP_DIR" <<'PY'
+import datetime, json, os, pathlib, subprocess, sys
+binary, root = sys.argv[1:]
+env = dict(os.environ, XDG_STATE_HOME=root, PATH='', TZ='UTC')
+today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+def quota(*args, payload=None):
+    return subprocess.check_output([binary, 'quota', *args], env=env, input=json.dumps(payload), text=True)
+for fraction in (0.85, 0.60):
+    line = quota('--statusline', payload={'email':'private@example.com', 'quota':{
+        'gemini-weekly':{'remaining_fraction':fraction,'reset_time':'2099-12-25T00:00:00Z'},
+        '3p-5h':{'remaining_fraction':1,'disabled':True},
+    }})
+assert '60.00%' in line and '已停用' in line and '100%' not in line
+path = pathlib.Path(root, 'tailctl', 'antigravity', today+'.json')
+assert path.stat().st_mode & 0o777 == 0o600
+assert 'private' not in path.read_text()
+assert not quota('--statusline', payload={'agent_state':'initializing'})
+report = json.loads(quota('--date', today, '--json'))
+windows = {w['id']: w for w in report['windows']}
+assert windows['gemini-weekly']['observed_used_pp'] == 25
+assert windows['3p-5h']['remaining_fraction'] is None
+assert '未提供固定日限额' in quota('--date', today)
+assert not report.get('magpie')
+# An explicit date is local even with a remote host selected and no SSH or agy on PATH.
+preview = json.loads(quota('--date', today, '--magpie-host', 'offline', '--rings', root))
+assert preview['windows'][0]['disabled'] and preview['windows'][1]['remaining_fraction'] == 0.60
+import struct
+for i in (1, 2):
+    png = pathlib.Path(root, f'tail-quota-{i}.png').read_bytes()
+    assert png[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II', png[16:24]) == (104,104)
+PY
+pass "offline Antigravity status line, private daily history and disabled quotas"
 
 echo "==> 4. Live ActivityWatch + Snapshot + Donut PNG Check"
 if curl -sf --max-time 2 http://127.0.0.1:5600/api/0/info >/dev/null 2>&1; then
@@ -53,6 +88,22 @@ assert d["aw"].get("server_online") is True, "AW server should report online"
 assert isinstance(d["aw"].get("watchers"), list) and len(d["aw"]["watchers"]) >= 1, "AW watchers missing"
 ' "$STATUS_JSON"
   pass "tailctl status --json schema, top_apps & AW heartbeats"
+
+  "$BIN" export > "$TMP_DIR/apps.csv"
+  "$BIN" export --json > "$TMP_DIR/dashboard.json"
+  python3 - "$TMP_DIR" <<'PY'
+import csv, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+with (root / 'apps.csv').open(newline='') as source:
+    report = csv.DictReader(source)
+    assert report.fieldnames == ['date','app_id','display_name','category','seconds','duration','share_pct']
+    assert all(float(row['seconds']) >= 0 and row['category'] for row in report)
+data = json.loads((root / 'dashboard.json').read_text())
+assert 0 <= data['focus']['focus_score'] <= 100
+assert len(data['snapshot']['timeline']) == 24
+assert abs(sum(a['seconds'] for a in data['apps']) - sum(c['seconds'] for c in data['categories'])) < 0.01
+PY
+  pass "CSV export and JSON dashboard aggregates"
 
   "$BIN" donut --out "$TMP_DIR/donut.png" --size 136
   python3 -c '

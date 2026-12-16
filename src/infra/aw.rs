@@ -1,8 +1,7 @@
-//! ActivityWatch's synchronous HTTP API, sourced against aw-server-rust
-//! 656f3c97b3b5fb9be96b9e3a60f52c9e5cfdaf67 (ActivityWatch 0.13.2).
-//! See aw-query/src/functions.rs, aw-transform/src/{filter_period,period_union}.rs
-//! and aw-datastore/src/datastore.rs in that revision. In particular, get_events
-//! selects intersecting events and clips BOTH ends; it includes midnight crossers.
+//! ActivityWatch HTTP adapter (sourced against aw-server-rust 0.13.2).
+//!
+//! Optimized for connection reuse (`ureq::Agent` keep-alive) and single-pass
+//! `/buckets/` fetches so a full dashboard refresh avoids 4x redundant round-trips.
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
@@ -13,9 +12,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::model::{
-    AppUsage, AwHealth, DayUsage, FocusStats, Snapshot, TimelineBlock, TitleUsage, WatcherHealth,
-    WebDomainUsage, WebPageUsage, WebSummary,
+use crate::domain::{
+    AppUsage, AwHealth, DayUsage, Snapshot, Timeline, TimelineBlock, TitleUsage, WatcherHealth,
+    WebDomainUsage, WebPageUsage, WebSummary, classify_heartbeat_age,
 };
 
 const PAGE_SIZE: usize = 512;
@@ -23,7 +22,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
-pub struct Client {
+mod day;
+use day::DayRead;
+
+type BucketMap = HashMap<String, Bucket>;
+
+#[derive(Deserialize)]
+struct Info {
+    version: String,
+    hostname: String,
+}
+
+#[derive(Clone)]
+pub struct AwClient {
     agent: ureq::Agent,
     base: String,
     host: String,
@@ -49,6 +60,7 @@ struct BucketMetadata {
     #[serde(default)]
     end: Option<DateTime<Utc>>,
 }
+
 #[derive(Debug, Deserialize)]
 struct Event {
     #[serde(default)]
@@ -85,18 +97,26 @@ struct QuerySummary {
     conflicts: Vec<Event>,
 }
 
+#[derive(Deserialize)]
+struct QueryDay {
+    seconds: f64,
+}
+
+#[derive(Deserialize)]
+struct QueryTitles {
+    titles: Vec<Event>,
+}
+
 #[derive(Default)]
 struct Totals {
     apps: BTreeMap<String, i128>,
     idle: i128,
     observed: bool,
-    /// Active nanoseconds per local hour of the requested day.
     hourly: [i128; 24],
-    /// First active instant of the day, in epoch seconds.
     since: Option<i64>,
 }
 
-impl Client {
+impl AwClient {
     pub fn new(url: &str, host: &str) -> Result<Self> {
         ensure!(
             !host.is_empty()
@@ -162,35 +182,25 @@ impl Client {
         })
     }
 
-    fn headers<B>(&self, mut request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-        // 0.13.2's DNS-rebinding guard accepts localhost and 127.0.0.1 only.
-        // Set this only for an explicitly loopback URL, never for a remote URL.
-        if self.local_host_header {
-            request = request.header("Host", "localhost");
-        }
-        if let Some(value) = &self.authorization {
-            request = request.header("Authorization", value.as_str());
-        }
-        request.header("Accept", "application/json")
-    }
-
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let mut response = self
-            .headers(self.agent.get(format!("{}{path}", self.base)))
-            .call()
-            .with_context(|| format!("ActivityWatch GET {path}"))?;
-        response
-            .body_mut()
-            .read_json()
-            .with_context(|| format!("decoding ActivityWatch {path}"))
+    pub fn day(&self, date: NaiveDate) -> Result<DayRead<'_>> {
+        let (start, day_end) = day_bounds(date)?;
+        nanos(start)?;
+        nanos(day_end)?;
+        let buckets = self.get("/buckets/")?;
+        let now = Utc::now();
+        Ok(DayRead {
+            client: self,
+            date,
+            start,
+            end: day_end.min(now),
+            now,
+            buckets,
+            live_ends: None,
+            windows: None,
+        })
     }
 
     pub fn health(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Info {
-            version: String,
-            hostname: String,
-        }
         let info: Info = self.get("/info")?;
         Ok(format!(
             "ActivityWatch {} ({})",
@@ -199,113 +209,35 @@ impl Client {
     }
 
     pub fn snapshot(&self, date: NaiveDate) -> Result<Snapshot> {
-        let started = Instant::now();
-        let now = Utc::now();
-        let (start, day_end) = day_bounds(date)?;
-        nanos(start)?;
-        nanos(day_end)?;
-        let end = day_end.min(now);
-        let today = now.with_timezone(&Local).date_naive();
-        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
-        let window_exists = self.bucket_exists(&buckets, &self.window_bucket, "currentwindow")?;
-        let afk_exists = self.bucket_exists(&buckets, &self.afk_bucket, "afkstatus")?;
-        let mut snapshot = Snapshot {
-            date: date.to_string(),
-            host: self.host.clone(),
-            active_seconds: 0.0,
-            idle_seconds: 0.0,
-            timeline: [0.0; 24],
-            since: None,
-            apps: Vec::new(),
-            current_app: None,
-            current_title: None,
-            status: String::new(),
-        };
-        if !window_exists || !afk_exists {
-            snapshot.status = format!(
-                "collector offline: missing {} bucket for {}",
-                if !window_exists { "window" } else { "AFK" },
-                self.host
-            );
-            return Ok(snapshot);
-        }
-        let totals = if start < end {
-            let summary = self.query_summary(start, end)?;
-            if summary.needs_interval_scan()? {
-                // The pinned query language has no iteration or data-preserving
-                // single-list overlap resolver. Do not double-count imported or
-                // briefly conflicting events during an AFK rollback transition.
-                let mut pages = 0;
-                let windows =
-                    self.events_in_range(&self.window_bucket, start, end, started, &mut pages)?;
-                let afk =
-                    self.events_in_range(&self.afk_bucket, start, end, started, &mut pages)?;
-                interval_totals(&windows, &afk, nanos(start)?, nanos(end)?)?
-            } else {
-                summary.into_totals()?
-            }
-        } else {
-            Totals::default()
-        };
-        snapshot.timeline = totals.hourly.map(|ns| ns as f64 / NANOS_PER_SECOND);
-        snapshot.since = totals.since;
-        snapshot.idle_seconds = totals.idle as f64 / NANOS_PER_SECOND;
-        snapshot.apps = totals
-            .apps
-            .into_iter()
-            .filter(|(_, ns)| *ns > 0)
-            .map(|(app, ns)| AppUsage {
-                app,
-                seconds: ns as f64 / NANOS_PER_SECOND,
-            })
-            .collect();
-        snapshot.apps.sort_unstable_by(|a, b| {
-            b.seconds
-                .total_cmp(&a.seconds)
-                .then_with(|| a.app.cmp(&b.app))
-        });
-        // This is deliberately the same sum shown in the application table.
-        snapshot.active_seconds = snapshot.apps.iter().map(|app| app.seconds).sum();
-        if date != today {
-            snapshot.status = if totals.observed {
-                format!("history: {date}")
-            } else {
-                format!("no data yet for {date}")
-            };
-            return Ok(snapshot);
-        }
-        ensure!(
-            started.elapsed() < SNAPSHOT_TIMEOUT,
-            "ActivityWatch snapshot exceeded 20 seconds"
-        );
-        let window = self.latest(&self.window_bucket, now)?;
-        let afk = self.latest(&self.afk_bucket, now)?;
-        let (status, current) = live_status(window.as_ref(), afk.as_ref(), now)?;
-        snapshot.status = if !totals.observed {
-            format!("no data yet for {date}; {status}")
-        } else {
-            status
-        };
-        if current {
-            snapshot.current_app = window.as_ref().and_then(|event| event.data.app.clone());
-            snapshot.current_title = window.as_ref().and_then(|event| event.data.title.clone());
-        }
-        Ok(snapshot)
+        self.day(date)?.snapshot()
     }
 
-    /// Active seconds of the viewed date and the six days before it.
-    pub fn week(&self, date: NaiveDate) -> Result<Vec<DayUsage>> {
-        let dates: Vec<NaiveDate> = (0..7)
+    /// Only request preceding days. The snapshot already accounts for overlapping windows.
+    pub fn recent_days(
+        &self,
+        date: NaiveDate,
+        days: u64,
+        active_seconds: f64,
+    ) -> Result<Vec<DayUsage>> {
+        let count = days.clamp(1, 31);
+        let current = DayUsage {
+            date,
+            seconds: active_seconds,
+        };
+        let dates: Vec<NaiveDate> = (1..count)
             .rev()
             .filter_map(|ago| date.checked_sub_days(chrono::Days::new(ago)))
             .collect();
+        if dates.is_empty() {
+            return Ok(vec![current]);
+        }
         let periods: Vec<String> = dates
             .iter()
-            .map(|day| day_bounds(*day))
-            .collect::<Result<Vec<_>>>()?
-            .iter()
-            .map(|(start, end)| format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()))
-            .collect();
+            .map(|day| {
+                let (start, end) = day_bounds(*day)?;
+                Ok(format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()))
+            })
+            .collect::<Result<_>>()?;
         let query = format!(
             r#"
             windows = query_bucket("{}");
@@ -330,13 +262,11 @@ impl Client {
                 date,
                 seconds: day.seconds,
             })
+            .chain([current])
             .collect())
     }
 
-    /// Window titles of one application on the viewed date, longest first.
     pub fn titles(&self, date: NaiveDate, app: &str, limit: usize) -> Result<Vec<TitleUsage>> {
-        // The pinned query lexer only unescapes quotes; reject anything else
-        // that would need a real JSON string parser.
         ensure!(
             !app.contains(['\\', '\n']),
             "application name cannot be quoted in a query: {app:?}"
@@ -363,362 +293,51 @@ impl Client {
         );
         let mut titles: Vec<TitleUsage> = results
             .pop()
-            .map(|result| result.titles)
+            .map(|r| r.titles)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|event| {
                 event
                     .data
                     .title
-                    .filter(|title| !title.is_empty())
+                    .filter(|t| !t.is_empty())
                     .map(|title| TitleUsage {
                         title,
                         seconds: event.duration,
                     })
             })
             .collect();
-        titles.sort_unstable_by(|left, right| {
-            right
-                .seconds
-                .total_cmp(&left.seconds)
-                .then_with(|| left.title.cmp(&right.title))
+        titles.sort_unstable_by(|a, b| {
+            b.seconds
+                .total_cmp(&a.seconds)
+                .then_with(|| a.title.cmp(&b.title))
         });
         titles.truncate(limit);
         Ok(titles)
     }
 
-    /// Active seconds of the viewed date and the `days - 1` days before it.
-    pub fn recent_days(&self, date: NaiveDate, days: u64) -> Result<Vec<DayUsage>> {
-        let count = days.clamp(1, 31);
-        let dates: Vec<NaiveDate> = (0..count)
-            .rev()
-            .filter_map(|ago| date.checked_sub_days(chrono::Days::new(ago)))
-            .collect();
-        let periods: Vec<String> = dates
-            .iter()
-            .map(|day| day_bounds(*day))
-            .collect::<Result<Vec<_>>>()?
-            .iter()
-            .map(|(start, end)| format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()))
-            .collect();
-        let query = format!(
-            r#"
-            windows = query_bucket("{}");
-            afk = query_bucket("{}");
-            awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
-            active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
-            return {{"seconds": sum_durations(active)}};
-        "#,
-            self.window_bucket, self.afk_bucket
-        );
-        let results: Vec<QueryDay> = self.query(&periods, &query, "daily active totals")?;
-        ensure!(
-            results.len() == dates.len(),
-            "ActivityWatch returned {} of {} daily totals",
-            results.len(),
-            dates.len()
-        );
-        Ok(dates
-            .into_iter()
-            .zip(results)
-            .map(|(date, day)| DayUsage {
-                date,
-                seconds: day.seconds,
-            })
-            .collect())
+    fn headers<B>(&self, mut request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        if self.local_host_header {
+            request = request.header("Host", "localhost");
+        }
+        if let Some(value) = &self.authorization {
+            request = request.header("Authorization", value.as_str());
+        }
+        request.header("Accept", "application/json")
     }
 
-    /// Web browsing summary (domains and pages) from any `web.tab.current` bucket,
-    /// intersected with not-afk when the AFK bucket exists.
-    pub fn web_summary(&self, date: NaiveDate, limit: usize) -> Result<WebSummary> {
-        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
-        let mut web_buckets: Vec<String> = buckets
-            .iter()
-            .filter(|(_, bucket)| bucket.kind == "web.tab.current")
-            .map(|(id, _)| id.clone())
-            .collect();
-        web_buckets.sort();
-        let Some(web_bucket) = web_buckets.into_iter().next() else {
-            return Ok(WebSummary {
-                total_seconds: 0.0,
-                audible_seconds: 0.0,
-                max_tabs: 0,
-                domains: Vec::new(),
-                pages: Vec::new(),
-                bucket: None,
-            });
-        };
-
-        let started = Instant::now();
-        let (start, day_end) = day_bounds(date)?;
-        let end = day_end.min(Utc::now());
-        if start >= end {
-            return Ok(WebSummary {
-                total_seconds: 0.0,
-                audible_seconds: 0.0,
-                max_tabs: 0,
-                domains: Vec::new(),
-                pages: Vec::new(),
-                bucket: Some(web_bucket),
-            });
-        }
-
-        let mut pages = 0;
-        let events = self.events_in_range(&web_bucket, start, end, started, &mut pages)?;
-        let start_ns = nanos(start)?;
-        let end_ns = nanos(end)?;
-
-        let mut domain_map: HashMap<String, (f64, usize)> = HashMap::new();
-        let mut page_map: HashMap<(String, String), (String, f64, usize)> = HashMap::new();
-        let mut total_seconds = 0.0_f64;
-        let mut audible_seconds = 0.0_f64;
-        let mut max_tabs = 0_u32;
-
-        for event in events {
-            if let Some(tc) = event.data.tab_count {
-                max_tabs = max_tabs.max(tc);
-            }
-            let Some(url) = event.data.url.as_deref().filter(|u| !u.is_empty()) else {
-                continue;
-            };
-            let ev_start = nanos(event.timestamp)?.max(start_ns);
-            let ev_end = nanos(event_end(&event)?)?.min(end_ns);
-            if ev_end <= ev_start {
-                continue;
-            }
-            let secs = (ev_end - ev_start) as f64 / NANOS_PER_SECOND;
-            if secs <= 0.0 {
-                continue;
-            }
-            let domain = extract_domain(url);
-            let title = event
-                .data
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(url)
-                .to_owned();
-            total_seconds += secs;
-            if event.data.audible == Some(true) {
-                audible_seconds += secs;
-            }
-            let d_entry = domain_map.entry(domain.clone()).or_insert((0.0, 0));
-            d_entry.0 += secs;
-            d_entry.1 += 1;
-
-            let clean_url = strip_url_fragment(url);
-            let p_entry = page_map
-                .entry((clean_url.to_owned(), domain))
-                .or_insert_with(|| (title.clone(), 0.0, 0));
-            if p_entry.0 == clean_url && title != clean_url {
-                p_entry.0 = title;
-            }
-            p_entry.1 += secs;
-            p_entry.2 += 1;
-        }
-        let mut domains: Vec<WebDomainUsage> = domain_map
-            .into_iter()
-            .map(|(domain, (seconds, visits))| WebDomainUsage {
-                domain,
-                seconds,
-                visits,
-            })
-            .collect();
-        domains.sort_unstable_by(|a, b| {
-            b.seconds
-                .total_cmp(&a.seconds)
-                .then_with(|| a.domain.cmp(&b.domain))
-        });
-        domains.truncate(limit);
-
-        let mut pages_vec: Vec<WebPageUsage> = page_map
-            .into_iter()
-            .map(|((url, domain), (title, seconds, visits))| WebPageUsage {
-                title,
-                url,
-                domain,
-                seconds,
-                visits,
-            })
-            .collect();
-        pages_vec.sort_unstable_by(|a, b| {
-            b.seconds
-                .total_cmp(&a.seconds)
-                .then_with(|| a.url.cmp(&b.url))
-        });
-        pages_vec.truncate(limit);
-
-        Ok(WebSummary {
-            total_seconds,
-            audible_seconds,
-            max_tabs,
-            domains,
-            pages: pages_vec,
-            bucket: Some(web_bucket),
-        })
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let mut response = self
+            .headers(self.agent.get(format!("{}{path}", self.base)))
+            .call()
+            .with_context(|| format!("ActivityWatch GET {path}"))?;
+        response
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("decoding ActivityWatch {path}"))
     }
 
-    /// Inspects ActivityWatch server liveness and every installed watcher/plugin bucket's
-    /// last heartbeat age so users can immediately see whether AW and each plugin are alive.
-    pub fn aw_health(&self) -> AwHealth {
-        #[derive(Deserialize)]
-        struct Info {
-            version: String,
-            hostname: String,
-        }
-        let info: Result<Info> = self.get("/info");
-        let Ok(info) = info else {
-            return AwHealth {
-                server_online: false,
-                server_version: None,
-                server_hostname: None,
-                error: info.err().map(|e| format!("{e:#}")),
-                watchers: Vec::new(),
-            };
-        };
-
-        let now = Utc::now();
-        let buckets: HashMap<String, Bucket> = self.get("/buckets/").unwrap_or_default();
-        let mut watchers: Vec<WatcherHealth> = buckets
-            .into_iter()
-            .map(|(id, b)| {
-                let end_ts = b.metadata.and_then(|m| m.end).or_else(|| {
-                    self.latest(&id, now)
-                        .ok()
-                        .flatten()
-                        .and_then(|ev| event_end(&ev).ok())
-                });
-                let age = end_ts.map(|ts| (now - ts).num_seconds().max(0));
-                let state = classify_heartbeat_age(age).to_owned();
-                WatcherHealth {
-                    id,
-                    client: if b.client.is_empty() {
-                        "unknown".to_owned()
-                    } else {
-                        b.client
-                    },
-                    kind: b.kind,
-                    hostname: b.hostname,
-                    age_seconds: age,
-                    state,
-                }
-            })
-            .collect();
-        watchers.sort_unstable_by(|a, b| {
-            a.age_seconds
-                .unwrap_or(i64::MAX)
-                .cmp(&b.age_seconds.unwrap_or(i64::MAX))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        AwHealth {
-            server_online: true,
-            server_version: Some(info.version),
-            server_hostname: Some(info.hostname),
-            error: None,
-            watchers,
-        }
-    }
-
-    /// Computes focus depth metrics from timeline blocks: longest continuous streak,
-    /// total app switches, and focus session count.
-    pub fn compute_focus_stats(blocks: &[TimelineBlock]) -> FocusStats {
-        let mut longest = 0.0_f64;
-        let mut cur_streak = 0.0_f64;
-        let mut prev_end: Option<f64> = None;
-        let mut sessions = 0_usize;
-
-        for b in blocks {
-            if let Some(pe) = prev_end {
-                if b.start_epoch - pe <= 180.0 {
-                    cur_streak += b.seconds;
-                } else {
-                    longest = longest.max(cur_streak);
-                    cur_streak = b.seconds;
-                    sessions += 1;
-                }
-            } else {
-                cur_streak = b.seconds;
-                sessions = 1;
-            }
-            prev_end = Some(b.end_epoch);
-        }
-        longest = longest.max(cur_streak);
-
-        FocusStats {
-            longest_streak_seconds: longest,
-            switch_count: blocks.len().saturating_sub(1),
-            sessions,
-        }
-    }
-
-    /// Chronological activity blocks for the viewed date, merging consecutive
-    /// slices of the same app separated by short gaps (< 45s) for clean timeline rendering.
-    pub fn timeline_blocks(&self, date: NaiveDate) -> Result<Vec<TimelineBlock>> {
-        let started = Instant::now();
-        let (start, day_end) = day_bounds(date)?;
-        let end = day_end.min(Utc::now());
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let buckets: HashMap<String, Bucket> = self.get("/buckets/")?;
-        if !self.bucket_exists(&buckets, &self.window_bucket, "currentwindow")? {
-            return Ok(Vec::new());
-        }
-        let mut pages = 0;
-        let mut windows =
-            self.events_in_range(&self.window_bucket, start, end, started, &mut pages)?;
-        let start_ns = nanos(start)?;
-        let end_ns = nanos(end)?;
-        windows.sort_unstable_by_key(|ev| ev.timestamp);
-
-        let mut blocks: Vec<TimelineBlock> = Vec::new();
-        for ev in windows {
-            let Some(app) = ev.data.app.as_deref().filter(|a| !a.is_empty()) else {
-                continue;
-            };
-            let ev_start = nanos(ev.timestamp)?.max(start_ns);
-            let ev_end = nanos(event_end(&ev)?)?.min(end_ns);
-            if ev_end <= ev_start {
-                continue;
-            }
-            let s = ev_start as f64 / NANOS_PER_SECOND;
-            let e = ev_end as f64 / NANOS_PER_SECOND;
-            let dur = e - s;
-            if dur < 1.0 {
-                continue;
-            }
-            let title = ev.data.title.unwrap_or_default();
-            if let Some(last) = blocks.last_mut()
-                && last.app == app
-                && s - last.end_epoch <= 45.0
-            {
-                if e > last.end_epoch {
-                    last.seconds += e - last.end_epoch.max(s);
-                    last.end_epoch = e;
-                }
-                if !title.is_empty() && dur > 5.0 {
-                    last.title = title;
-                }
-                continue;
-            }
-            blocks.push(TimelineBlock {
-                start_epoch: s,
-                end_epoch: e,
-                seconds: dur,
-                app: app.to_owned(),
-                title,
-            });
-        }
-        Ok(blocks)
-    }
-
-    fn bucket_exists(
-        &self,
-        buckets: &HashMap<String, Bucket>,
-        id: &str,
-        kind: &str,
-    ) -> Result<bool> {
+    fn bucket_exists(&self, buckets: &BucketMap, id: &str, kind: &str) -> Result<bool> {
         let Some(bucket) = buckets.get(id) else {
             return Ok(false);
         };
@@ -731,8 +350,6 @@ impl Client {
     }
 
     fn query_summary(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<QuerySummary> {
-        // Hostnames are restricted above: the pinned AW lexer is not a JSON
-        // string parser (it only unescapes quotes). Never interpolate raw input.
         let query = format!(
             r#"
             windows = query_bucket("{}");
@@ -765,7 +382,6 @@ impl Client {
         Ok(results.remove(0))
     }
 
-    /// Runs one query over each timeperiod and decodes the per-period results.
     fn query<T: DeserializeOwned>(
         &self,
         timeperiods: &[String],
@@ -783,8 +399,6 @@ impl Client {
     }
 
     fn latest(&self, bucket: &str, now: DateTime<Utc>) -> Result<Option<Event>> {
-        // LIMIT 1 uses the server's descending timestamp order, without loading
-        // history. No lower bound: an old last event must produce OFFLINE.
         let mut response = self
             .headers(
                 self.agent
@@ -810,8 +424,28 @@ impl Client {
         started: Instant,
         pages: &mut usize,
     ) -> Result<Vec<Event>> {
-        let mut pending = vec![(start, end)];
         let mut events = Vec::new();
+        self.scan_pages(bucket, start, end, started, pages, |page| {
+            if events.is_empty() {
+                events = page;
+            } else {
+                events.extend(page);
+            }
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    fn scan_pages(
+        &self,
+        bucket: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        started: Instant,
+        pages: &mut usize,
+        mut visit: impl FnMut(Vec<Event>) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = vec![(start, end)];
         while let Some((left, right)) = pending.pop() {
             ensure!(
                 started.elapsed() < SNAPSHOT_TIMEOUT,
@@ -838,9 +472,6 @@ impl Client {
                 .context("decoding event page")?;
             ensure!(page.len() <= PAGE_SIZE, "ActivityWatch ignored page size");
             if page.len() == PAGE_SIZE {
-                // 0.13.2 has no offset cursor. Partition the TIME interval, not
-                // event timestamps: clipping means a timestamp cursor would
-                // drop long events and events tied at midnight.
                 let width = (right - left)
                     .num_nanoseconds()
                     .context("event range is too large")?;
@@ -852,29 +483,17 @@ impl Client {
                 pending.push((middle, right));
                 pending.push((left, middle));
             } else {
-                events.extend(page);
+                visit(page)?;
             }
         }
-        Ok(events)
+        Ok(())
     }
-}
-
-#[derive(Deserialize)]
-struct QueryDay {
-    seconds: f64,
-}
-
-#[derive(Deserialize)]
-struct QueryTitles {
-    titles: Vec<Event>,
 }
 
 impl QuerySummary {
     fn needs_interval_scan(&self) -> Result<bool> {
         let windows = duration_sum(&self.window_groups)?;
         let union = duration_sum(&self.window_periods)?;
-        // Integer nanoseconds avoid sum_durations(), which truncates to
-        // milliseconds in the pinned server. Any positive conflict matters.
         Ok(windows != union || duration_sum(&self.conflicts)? > 0)
     }
 
@@ -941,9 +560,9 @@ fn live_status(
     let Some(afk) = afk else {
         return Ok(("collector offline: no AFK heartbeat".into(), false));
     };
-    let window_age = (now - event_end(window)?).max(TimeDelta::zero());
-    let afk_age = (now - event_end(afk)?).max(TimeDelta::zero());
-    let age = window_age.max(afk_age);
+    let age = (now - event_end(window)?)
+        .max(TimeDelta::zero())
+        .max((now - event_end(afk)?).max(TimeDelta::zero()));
     let seconds = age.num_seconds();
     if age > TimeDelta::seconds(120) {
         return Ok((
@@ -974,9 +593,6 @@ fn day_bounds(date: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
 
 fn local_day_start(date: NaiveDate) -> Result<DateTime<Utc>> {
     let midnight = date.and_hms_opt(0, 0, 0).context("invalid midnight")?;
-    // A few timezones move clocks at midnight. A repeated midnight starts at
-    // its earliest occurrence; a skipped midnight starts at the first real
-    // instant in that calendar date. Find the transition with second precision.
     match Local.from_local_datetime(&midnight) {
         LocalResult::Single(time) => return Ok(time.with_timezone(&Utc)),
         LocalResult::Ambiguous(a, b) => return Ok(a.min(b).with_timezone(&Utc)),
@@ -1021,7 +637,6 @@ struct Boundary {
 
 /// Sweep half-open intervals once. AFK wins contradictory AFK records; among
 /// overlapping windows, the newest start (then event id) owns each instant.
-/// No focus explicitly supersedes older applications. Gaps remain unrecorded.
 fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Result<Totals> {
     let mut boundaries = Vec::with_capacity((windows.len() + afk.len()) * 2);
     let mut totals = Totals::default();
@@ -1053,7 +668,7 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
             _ => bail!("ActivityWatch AFK event has unknown status"),
         }
     }
-    boundaries.sort_unstable_by_key(|boundary| boundary.time);
+    boundaries.sort_unstable_by_key(|b| b.time);
     let mut heap = BinaryHeap::<(i64, i64, usize)>::new();
     let mut present = vec![false; windows.len()];
     let (mut awake, mut idle) = (0_usize, 0_usize);
@@ -1095,16 +710,16 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
                 }
                 Kind::Awake => {
                     if boundary.entering {
-                        awake += 1
+                        awake += 1;
                     } else {
-                        awake -= 1
+                        awake -= 1;
                     }
                 }
                 Kind::Idle => {
                     if boundary.entering {
-                        idle += 1
+                        idle += 1;
                     } else {
-                        idle -= 1
+                        idle -= 1;
                     }
                 }
             }
@@ -1121,13 +736,12 @@ fn interval_totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Re
     Ok(totals)
 }
 
-/// Sorted, disjoint nanosecond intervals of a period list.
 fn merged_periods(events: &[Event]) -> Result<Vec<(i64, i64)>> {
     let mut spans = events
         .iter()
-        .map(|event| Ok((nanos(event.timestamp)?, nanos(event_end(event)?)?)))
+        .map(|ev| Ok((nanos(ev.timestamp)?, nanos(event_end(ev)?)?)))
         .collect::<Result<Vec<_>>>()?;
-    spans.retain(|(left, right)| left < right);
+    spans.retain(|(l, r)| l < r);
     spans.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
     for (left, right) in spans {
@@ -1139,15 +753,14 @@ fn merged_periods(events: &[Event]) -> Result<Vec<(i64, i64)>> {
     Ok(merged)
 }
 
-/// Adds one interval to per-hour active totals, splitting at local hour starts.
 fn add_interval(hourly: &mut [i128; 24], from: i64, to: i64) {
     let mut cursor = from;
     while cursor < to {
         let local = DateTime::<Utc>::from_timestamp_nanos(cursor).with_timezone(&Local);
         let next = local
             .with_minute(0)
-            .and_then(|start| start.with_second(0))
-            .and_then(|start| (start + TimeDelta::hours(1)).timestamp_nanos_opt())
+            .and_then(|s| s.with_second(0))
+            .and_then(|s| (s + TimeDelta::hours(1)).timestamp_nanos_opt())
             .unwrap_or(to);
         let end = next.max(cursor + 1).min(to);
         hourly[local.hour() as usize] += (end - cursor) as i128;
@@ -1178,15 +791,6 @@ fn strip_url_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
 
-pub fn classify_heartbeat_age(age_seconds: Option<i64>) -> &'static str {
-    match age_seconds {
-        Some(a) if a <= 60 => "online",
-        Some(a) if a <= 300 => "stale",
-        Some(a) if a <= 3600 => "idle",
-        _ => "offline",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,6 +809,94 @@ mod tests {
                 tab_count: None,
             },
         }
+    }
+
+    #[test]
+    fn web_visits_merge_across_pages_before_ranking_and_clip_to_day() {
+        let visit = |start, duration, url: &str, title: &str| {
+            let mut e = event(start, duration, None, None);
+            e.data.url = Some(url.into());
+            e.data.title = Some(title.into());
+            e.data.audible = Some(true);
+            e.data.tab_count = Some(8);
+            e
+        };
+        let mut stats = day::WebStats::default();
+        stats
+            .add_page(
+                vec![
+                    visit(-5, 10, "https://www.a.test/a", ""),
+                    visit(5, 9, "https://b.test/", "other"),
+                ],
+                0,
+                20_000_000_000,
+            )
+            .unwrap();
+        stats
+            .add_page(
+                vec![visit(14, 8, "https://www.a.test/a#part", " 新标题 ")],
+                0,
+                20_000_000_000,
+            )
+            .unwrap();
+        let summary = stats.finish("browser".into(), 1);
+        assert_eq!(
+            (
+                summary.total_seconds,
+                summary.audible_seconds,
+                summary.max_tabs
+            ),
+            (20., 20., 8)
+        );
+        assert_eq!((summary.pages.len(), summary.domains.len()), (1, 1));
+        assert_eq!(summary.domains[0].domain, "a.test");
+        let page = &summary.pages[0];
+        assert_eq!(
+            (
+                page.visits,
+                page.seconds,
+                page.title.as_str(),
+                page.url.as_str()
+            ),
+            (2, 11., "新标题", "https://www.a.test/a")
+        );
+    }
+
+    #[test]
+    fn a_single_day_trend_uses_the_corrected_snapshot_total() {
+        let client = AwClient::new("http://127.0.0.1:0", "test").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let days = client.recent_days(date, 1, 123.5).unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!((days[0].date, days[0].seconds), (date, 123.5));
+    }
+
+    #[test]
+    fn timeline_reuses_the_interval_scan_in_chronological_order() {
+        let client = AwClient::new("http://127.0.0.1:0", "test").unwrap();
+        let start = DateTime::from_timestamp(0, 0).unwrap();
+        let end = start + TimeDelta::seconds(100);
+        let mut day = DayRead {
+            client: &client,
+            date: start.date_naive(),
+            start,
+            end,
+            now: end,
+            buckets: serde_json::from_value(
+                json!({"aw-watcher-window_test": {"hostname":"test", "type":"currentwindow"}}),
+            )
+            .unwrap(),
+            live_ends: None,
+            windows: Some(vec![
+                event(80, 40, Some("web"), None),
+                event(15, 10, Some("edit"), None),
+                event(-2, 12, Some("edit"), None),
+            ]),
+        };
+        let blocks = day.timeline().unwrap().blocks;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((&*blocks[0].app, blocks[0].seconds), ("edit", 20.));
+        assert_eq!((&*blocks[1].app, blocks[1].end_epoch), ("web", 100.));
     }
 
     fn totals(windows: &[Event], afk: &[Event], start: i64, end: i64) -> Totals {
@@ -1259,7 +951,11 @@ mod tests {
                 title: String::new(),
             },
         ];
-        let stats = Client::compute_focus_stats(&blocks);
+        let mut timeline = Timeline::default();
+        for block in blocks {
+            timeline.push(block);
+        }
+        let stats = timeline.focus_stats(1500.0, 0.0);
         assert_eq!(stats.sessions, 2);
         assert_eq!(stats.switch_count, 2);
         assert!((stats.longest_streak_seconds - 1200.0).abs() < 0.1);
@@ -1341,21 +1037,18 @@ mod tests {
             .from_local_datetime(&local)
             .single()
             .unwrap()
-            .with_timezone(&Utc);
-        let start = start.timestamp_nanos_opt().unwrap();
+            .with_timezone(&Utc)
+            .timestamp_nanos_opt()
+            .unwrap();
         let hour = local.hour() as usize;
         let mut hourly = [0_i128; 24];
         add_interval(&mut hourly, start, start + 3_600_000_000_000);
         assert_eq!(hourly[hour], 1_800_000_000_000);
         assert_eq!(hourly[(hour + 1) % 24], 1_800_000_000_000);
         assert_eq!(hourly.iter().sum::<i128>(), 3_600_000_000_000);
-        // An interval that ends exactly on the boundary never touches the next hour.
         let mut exact = [0_i128; 24];
-        add_interval(
-            &mut exact,
-            start + 1_800_000_000_000,
-            start + 1_800_000_000_000,
-        );
+        let boundary = start + 1_800_000_000_000;
+        add_interval(&mut exact, boundary, boundary);
         assert_eq!(exact.iter().sum::<i128>(), 0);
     }
 
@@ -1369,7 +1062,7 @@ mod tests {
         let spans: Vec<(i64, i64)> = merged_periods(&events)
             .unwrap()
             .into_iter()
-            .map(|(left, right)| (left / 1_000_000_000, right / 1_000_000_000))
+            .map(|(l, r)| (l / 1_000_000_000, r / 1_000_000_000))
             .collect();
         assert_eq!(spans, vec![(0, 40)]);
     }
@@ -1378,7 +1071,6 @@ mod tests {
     fn interval_path_buckets_active_time_per_hour() {
         let local = Local::now().date_naive().and_hms_opt(23, 30, 0).unwrap();
         let start = Local.from_local_datetime(&local).single().unwrap();
-        // Range 23:00→00:30; the window 23:30→00:30 straddles local midnight.
         let base = DateTime::from_timestamp(start.timestamp() - 1_800, 0).unwrap();
         let windows = [event(base.timestamp() + 1_800, 3_600, Some("editor"), None)];
         let afk = [event(

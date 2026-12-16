@@ -26,8 +26,8 @@ use ratatui::{
 };
 
 use crate::{
-    api::Client,
-    model::{AppUsage, DayUsage, Snapshot, TitleUsage, format_duration as duration},
+    domain::{AppUsage, DayUsage, Snapshot, TitleUsage, format_duration as duration},
+    infra::aw::AwClient,
 };
 
 type PanicHook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
@@ -137,7 +137,7 @@ impl View {
         }
     }
 
-    fn refresh(&mut self, client: &Client) {
+    fn refresh(&mut self, client: &AwClient) {
         match client.snapshot(self.date) {
             Ok(snapshot) => {
                 let apps_changed = self.snapshot.as_ref().is_none_or(|previous| {
@@ -146,12 +146,14 @@ impl View {
                             old.app != new.app || old.seconds.to_bits() != new.seconds.to_bits()
                         })
                 });
+                let active_seconds = snapshot.active_seconds;
                 self.snapshot = Some(snapshot);
                 self.error = None;
                 self.last_success = Some(Instant::now());
                 if apps_changed {
                     self.reindex();
                 }
+                self.refresh_details(client, active_seconds);
             }
             Err(error) => {
                 // Retain both data and its original date. A failed date change
@@ -159,7 +161,6 @@ impl View {
                 self.error = Some(format!("{error:#}"));
             }
         }
-        self.refresh_details(client);
     }
 
     fn reindex(&mut self) {
@@ -190,7 +191,7 @@ impl View {
 
     /// Secondary queries for the full dashboard run at a slower cadence than
     /// the per-second snapshot; failures keep the panel and retry later.
-    fn refresh_details(&mut self, client: &Client) {
+    fn refresh_details(&mut self, client: &AwClient, active_seconds: f64) {
         if self.details_date != Some(self.date) {
             self.details_date = Some(self.date);
             self.titles = None;
@@ -199,28 +200,17 @@ impl View {
         if !wide(self.body) {
             return;
         }
-        let selected = self.indices.get(self.selected).and_then(|&index| {
-            self.snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.apps[index].app.clone())
-        });
-        if let Some(app) = selected {
-            let stale = self
+        if let Some(app) = self.selected_app() {
+            if self
                 .titles
                 .as_ref()
-                .is_none_or(|(cached, at, _)| cached != &app || at.elapsed() >= TITLES_EVERY);
-            if stale {
+                .is_none_or(|(cached, at, _)| cached != app || at.elapsed() >= TITLES_EVERY)
+            {
                 let fetched = Instant::now();
-                match client.titles(self.date, &app, 8) {
-                    Ok(titles) => {
-                        self.titles = Some((app, fetched, titles));
-                        self.titles_error = None;
-                    }
-                    Err(error) => {
-                        self.titles_error = Some(format!("{error:#}"));
-                        self.titles = Some((app, fetched, Vec::new()));
-                    }
-                }
+                let result = client.titles(self.date, app, 8);
+                let error = result.as_ref().err().map(|e| format!("{e:#}"));
+                self.titles = Some((app.to_owned(), fetched, result.unwrap_or_default()));
+                self.titles_error = error;
             }
         } else {
             self.titles = None;
@@ -231,17 +221,19 @@ impl View {
             .is_none_or(|(at, _)| at.elapsed() >= WEEK_EVERY)
         {
             let fetched = Instant::now();
-            match client.week(self.date) {
-                Ok(days) => {
-                    self.week = Some((fetched, days));
-                    self.week_error = None;
-                }
-                Err(error) => {
-                    self.week_error = Some(format!("{error:#}"));
-                    self.week = Some((fetched, Vec::new()));
-                }
-            }
+            let result = client.recent_days(self.date, 7, active_seconds);
+            self.week_error = result.as_ref().err().map(|e| format!("{e:#}"));
+            self.week = Some((fetched, result.unwrap_or_default()));
+        } else if let Some((_, days)) = &mut self.week
+            && let Some(today) = days.last_mut()
+        {
+            today.seconds = active_seconds;
         }
+    }
+
+    fn selected_app(&self) -> Option<&str> {
+        let index = *self.indices.get(self.selected)?;
+        Some(&self.snapshot.as_ref()?.apps[index].app)
     }
 
     fn change_query(&mut self) {
@@ -366,47 +358,34 @@ impl View {
         self.draw_header(frame, chunks[0]);
         self.draw_status(frame, chunks[1]);
         self.body = chunks[2];
-        if chunks[2].height > 0 && wide(chunks[2]) {
-            // Full dashboard: hourly meters, three columns, weekly meters.
-            let per_row = timeline_per_row(chunks[2].width);
-            let timeline_rows = 1 + 24usize.div_ceil(per_row) as u16;
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(timeline_rows),
-                    Constraint::Min(0),
-                    Constraint::Length(3),
-                ])
-                .split(chunks[2]);
-            self.draw_timeline(frame, rows[0]);
-            let columns = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(52),
-                    Constraint::Percentage(24),
-                    Constraint::Percentage(24),
-                ])
-                .split(rows[1]);
-            self.draw_apps(frame, columns[0]);
-            self.draw_titles(frame, columns[1]);
-            self.draw_focus(frame, columns[2]);
-            self.draw_week(frame, rows[2]);
-        } else if chunks[2].height > 0 && chunks[2].width >= 90 && chunks[2].height >= 6 {
-            let body = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-                .split(chunks[2]);
-            self.draw_apps(frame, body[0]);
-            self.draw_focus(frame, body[1]);
-        } else if chunks[2].height >= 9 {
-            let body = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(4), Constraint::Length(4)])
-                .split(chunks[2]);
-            self.draw_apps(frame, body[0]);
-            self.draw_focus(frame, body[1]);
-        } else if chunks[2].height > 0 {
-            self.draw_apps(frame, chunks[2]);
+        let body = self.body;
+        if wide(body) {
+            let timeline_rows = 1 + 24usize.div_ceil(timeline_per_row(body.width)) as u16;
+            let [hours, middle, week] = Layout::vertical([
+                Constraint::Length(timeline_rows),
+                Constraint::Min(0),
+                Constraint::Length(3),
+            ])
+            .areas(body);
+            self.draw_timeline(frame, hours);
+            let [apps, titles, focus] =
+                Layout::horizontal([52, 24, 24].map(Constraint::Percentage)).areas(middle);
+            self.draw_apps(frame, apps);
+            self.draw_titles(frame, titles);
+            self.draw_focus(frame, focus);
+            self.draw_week(frame, week);
+        } else if body.width >= 90 && body.height >= 6 {
+            let [apps, focus] =
+                Layout::horizontal([64, 36].map(Constraint::Percentage)).areas(body);
+            self.draw_apps(frame, apps);
+            self.draw_focus(frame, focus);
+        } else if body.height >= 9 {
+            let [apps, focus] =
+                Layout::vertical([Constraint::Min(4), Constraint::Length(4)]).areas(body);
+            self.draw_apps(frame, apps);
+            self.draw_focus(frame, focus);
+        } else {
+            self.draw_apps(frame, body);
         }
         if footer_height > 0 {
             self.draw_footer(frame, chunks[3]);
@@ -463,13 +442,14 @@ impl View {
             return;
         }
         let width = (area.width / 2).clamp(24, 60);
+        let label = format!("{}/{}", duration(active), duration(awake));
         let meter = meter(
             "Day",
             &[
                 (ratio(active, awake), green()),
                 (ratio(idle, awake), blue_bold()),
             ],
-            &format!("{}/{}", duration(active), duration(awake)),
+            &label,
             width,
         );
         frame.render_widget(
@@ -541,19 +521,8 @@ impl View {
     /// Application table in htop's process-list style: a black-on-green header
     /// with the sorted column highlighted, selection as black on cyan.
     fn draw_apps(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        if area.height == 0 || area.width == 0 {
-            return;
-        }
-        frame.render_widget(
-            Paragraph::new(app_header(area.width, self.sort == Sort::Name)),
-            Rect { height: 1, ..area },
-        );
-        let inner = Rect {
-            y: area.y.saturating_add(1),
-            height: area.height - 1,
-            ..area
-        };
-        if inner.height == 0 {
+        let inner = panel(frame, area, app_header(area.width, self.sort == Sort::Name));
+        if inner.is_empty() {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -617,83 +586,41 @@ impl View {
     }
 
     fn draw_titles(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.height == 0 || area.width == 0 {
-            return;
-        }
-        let app = self
-            .indices
-            .get(self.selected)
-            .and_then(|&index| self.snapshot.as_ref().map(|s| s.apps[index].app.as_str()));
+        let app = self.selected_app();
         let title = match app {
             Some(app) => format!(" WINDOW TITLE · {app} "),
             None => " WINDOW TITLE ".to_owned(),
         };
-        frame.render_widget(
-            Paragraph::new(Line::styled(title, header_style())),
-            Rect { height: 1, ..area },
-        );
-        let inner = Rect {
-            y: area.y.saturating_add(1),
-            height: area.height - 1,
-            ..area
-        };
-        if inner.height == 0 || inner.width == 0 {
-            return;
-        }
-        let lines: Vec<Line> = match app {
-            None => vec![Line::styled(" No application selected", dim())],
-            Some(app) => match &self.titles {
-                Some((cached, _, titles)) if cached == app => {
-                    if titles.is_empty() {
-                        vec![Line::styled(
-                            format!(
-                                " {}",
-                                self.titles_error
-                                    .as_deref()
-                                    .unwrap_or("No window titles recorded")
+        let inner = panel(frame, area, Line::styled(title, header_style()));
+        let message = match (app, &self.titles) {
+            (None, _) => Line::styled(" No application selected", dim()),
+            (Some(app), Some((cached, _, titles))) if cached == app => {
+                if let Some(error) = &self.titles_error {
+                    Line::styled(format!(" {error}"), red_bold())
+                } else if titles.is_empty() {
+                    Line::styled(" No window titles recorded", dim())
+                } else {
+                    let width = usize::from(inner.width.saturating_sub(7)).max(1);
+                    for (row, title) in inner.rows().zip(titles) {
+                        let line = Line::from(vec![
+                            Span::raw(fit(&title.title, width)),
+                            Span::styled(
+                                fit(&duration(title.seconds), 6),
+                                magnitude(title.seconds),
                             ),
-                            if self.titles_error.is_some() {
-                                red_bold()
-                            } else {
-                                dim()
-                            },
-                        )]
-                    } else {
-                        let name_width = usize::from(inner.width.saturating_sub(7)).max(1);
-                        titles
-                            .iter()
-                            .take(usize::from(inner.height))
-                            .map(|title| {
-                                Line::from(vec![
-                                    Span::raw(fit(&title.title, name_width)),
-                                    Span::styled(
-                                        fit(&duration(title.seconds), 6),
-                                        magnitude(title.seconds),
-                                    ),
-                                ])
-                            })
-                            .collect()
+                        ]);
+                        frame.render_widget(line, row);
                     }
+                    return;
                 }
-                _ => vec![Line::styled(" Loading…", dim())],
-            },
+            }
+            _ => Line::styled(" Loading…", dim()),
         };
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(message, inner);
     }
 
     fn draw_focus(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.height == 0 || area.width == 0 {
-            return;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::styled(" CURRENT FOCUS ", header_style())),
-            Rect { height: 1, ..area },
-        );
-        let inner = Rect {
-            y: area.y.saturating_add(1),
-            height: area.height - 1,
-            ..area
-        };
+        let inner = panel(frame, area, Line::styled(" CURRENT FOCUS ", header_style()));
         let Some(snapshot) = &self.snapshot else {
             frame.render_widget(
                 Paragraph::new(" Awaiting collector data").style(dim()),
@@ -736,152 +663,72 @@ impl View {
 
     /// One htop bar meter per hour of the day, wrapped into rows.
     fn draw_timeline(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.height == 0 || area.width == 0 {
-            return;
-        }
-        let timeline = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.timeline)
-            .unwrap_or_default();
-        let peak = timeline.iter().copied().fold(0.0, f64::max);
-        let header = match timeline
+        let timeline = self.snapshot.as_ref().map_or(&[0.0; 24], |s| &s.timeline);
+        let peak = timeline
             .iter()
             .enumerate()
-            .max_by(|(_, left), (_, right)| left.total_cmp(right))
-            .filter(|(_, value)| **value > 0.0)
-        {
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .filter(|(_, v)| **v > 0.0);
+        let header = match peak {
             Some((hour, value)) => format!(
                 " HOURS  active per hour · peak {hour:02}:00 {}",
                 duration(*value)
             ),
             None => " HOURS  active per hour".to_owned(),
         };
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                header,
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Rect { height: 1, ..area },
+        let inner = panel(
+            frame,
+            area,
+            Line::styled(header, Style::default().add_modifier(Modifier::BOLD)),
         );
-        let inner = Rect {
-            y: area.y.saturating_add(1),
-            height: area.height - 1,
-            ..area
-        };
-        if inner.height == 0 {
-            return;
-        }
-        let per_row = timeline_per_row(area.width);
-        let cell = area.width / per_row as u16;
         let now = Local::now();
         let current = (self.date == now.date_naive()).then_some(now.hour() as usize);
-        for (hour, value) in timeline.iter().enumerate() {
-            let (row, column) = (hour / per_row, hour % per_row);
-            if row as u16 >= inner.height {
-                break;
-            }
-            let value = seconds(*value);
-            let fill = if current == Some(hour) {
-                white_bold()
-            } else {
-                green()
-            };
-            let label = if value > 0.0 {
-                compact(value)
-            } else {
-                String::new()
-            };
-            // One blank column between meters so adjacent captions read apart.
-            let mut line = meter(
+        let per_row = timeline_per_row(area.width);
+        let max = peak.map_or(0.0, |(_, v)| *v);
+        for (cell, (hour, &value)) in meter_cells(inner, per_row).zip(timeline.iter().enumerate()) {
+            draw_meter(
+                frame,
+                cell,
                 &format!("{hour:02}"),
-                &[(ratio(value, peak), fill)],
-                &label,
-                cell.saturating_sub(1),
-            );
-            if current == Some(hour) {
-                line.spans[0].style = white_bold();
-            }
-            frame.render_widget(
-                Paragraph::new(line),
-                Rect {
-                    x: inner.x.saturating_add(column as u16 * cell),
-                    y: inner.y.saturating_add(row as u16),
-                    width: cell,
-                    height: 1,
-                },
+                seconds(value),
+                max,
+                current == Some(hour),
+                compact,
             );
         }
     }
 
     fn draw_week(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.height == 0 || area.width == 0 {
-            return;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::styled(
+        let inner = panel(
+            frame,
+            area,
+            Line::styled(
                 " LAST 7 DAYS  active time",
                 Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Rect { height: 1, ..area },
+            ),
         );
-        let inner = Rect {
-            y: area.y.saturating_add(1),
-            height: area.height - 1,
-            ..area
-        };
-        if inner.height == 0 {
-            return;
-        }
         let Some((_, days)) = &self.week else {
             frame.render_widget(Paragraph::new(" Loading…").style(dim()), inner);
             return;
         };
         if days.is_empty() {
-            frame.render_widget(
-                Paragraph::new(format!(
-                    " {}",
-                    self.week_error.as_deref().unwrap_or("No daily totals")
-                ))
-                .style(red_bold()),
-                inner,
-            );
+            let message = self.week_error.as_deref().unwrap_or("No daily totals");
+            frame.render_widget(Line::styled(format!(" {message}"), red_bold()), inner);
             return;
         }
         let peak = days
             .iter()
             .map(|day| seconds(day.seconds))
             .fold(0.0, f64::max);
-        let cell = inner.width / days.len() as u16;
-        for (index, day) in days.iter().enumerate() {
-            let value = seconds(day.seconds);
-            let label = if value > 0.0 {
-                duration(value)
-            } else {
-                String::new()
-            };
-            let fill = if day.date == self.date {
-                white_bold()
-            } else {
-                green()
-            };
-            let mut line = meter(
-                &format!("{}", day.date.format("%a%d")),
-                &[(ratio(value, peak), fill)],
-                &label,
-                cell.saturating_sub(1),
-            );
-            if day.date == self.date {
-                line.spans[0].style = white_bold();
-            }
-            frame.render_widget(
-                Paragraph::new(line),
-                Rect {
-                    x: inner.x.saturating_add(index as u16 * cell),
-                    y: inner.y,
-                    width: cell,
-                    height: 1,
-                },
+        for (cell, day) in meter_cells(inner, days.len()).zip(days) {
+            draw_meter(
+                frame,
+                cell,
+                &day.date.format("%a%d").to_string(),
+                seconds(day.seconds),
+                peak,
+                day.date == self.date,
+                duration,
             );
         }
     }
@@ -911,19 +758,22 @@ impl View {
         let mut spans = vec![Span::raw(" ")];
         if self.searching {
             spans.push(Span::styled("/", function_key()));
-            spans.push(Span::styled(self.query.clone(), function_key()));
+            spans.push(Span::styled(self.query.as_str(), function_key()));
             spans.push(Span::raw("▏  Enter apply · Esc clear "));
         } else {
             for (key, text) in keys {
                 spans.push(Span::styled(*key, function_key()));
-                spans.push(Span::raw(format!("{text}  ")));
+                spans.push(Span::raw(*text));
+                spans.push(Span::raw("  "));
             }
             if !self.query.is_empty() {
-                spans.push(Span::raw(format!("search:{} ", self.query)));
+                spans.push(Span::raw("search:"));
+                spans.push(Span::raw(self.query.as_str()));
+                spans.push(Span::raw(" "));
             }
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(function_bar()),
+            Paragraph::new(Line::from(spans)).style(selected_style()),
             area,
         );
     }
@@ -936,7 +786,7 @@ enum Action {
 }
 
 /// Runs the view only for the lifetime of this call; no UI worker remains resident.
-pub fn run(client: Client, date: NaiveDate, refresh_seconds: u64) -> Result<()> {
+pub fn run(client: AwClient, date: NaiveDate, refresh_seconds: u64) -> Result<()> {
     let interval = Duration::from_secs(refresh_seconds.max(1));
     Instant::now()
         .checked_add(interval)
@@ -1155,49 +1005,94 @@ fn magnitude(value: f64) -> Style {
     if value >= 3600.0 { green() } else { cyan() }
 }
 
+fn panel(frame: &mut Frame<'_>, area: Rect, header: Line<'_>) -> Rect {
+    if area.is_empty() {
+        return area;
+    }
+    frame.render_widget(header, Rect { height: 1, ..area });
+    Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    }
+}
+
+fn meter_cells(area: Rect, columns: usize) -> impl Iterator<Item = Rect> {
+    let width = area.width / columns as u16;
+    area.rows().flat_map(move |row| {
+        (0..columns).map(move |col| Rect {
+            x: row.x + col as u16 * width,
+            width,
+            ..row
+        })
+    })
+}
+
+fn draw_meter(
+    frame: &mut Frame<'_>,
+    cell: Rect,
+    caption: &str,
+    value: f64,
+    peak: f64,
+    current: bool,
+    format: fn(f64) -> String,
+) {
+    let fill = if current { white_bold() } else { green() };
+    let label = if value > 0.0 {
+        format(value)
+    } else {
+        String::new()
+    };
+    let mut line = meter(
+        caption,
+        &[(ratio(value, peak), fill)],
+        &label,
+        cell.width.saturating_sub(1),
+    );
+    if current {
+        line.spans[0].style = fill;
+    }
+    frame.render_widget(line, cell);
+}
+
 /// htop-style meter: caption, `[` fill `]`, and a right-aligned label drawn
 /// over the bar.
-fn meter(caption: &str, segments: &[(f64, Style)], label: &str, width: u16) -> Line<'static> {
+fn meter<'a>(caption: &'a str, segments: &[(f64, Style)], label: &'a str, width: u16) -> Line<'a> {
     let width = usize::from(width);
-    let caption: String = caption.chars().take(width.saturating_sub(3)).collect();
+    let caption = &caption[..caption
+        .char_indices()
+        .nth(width.saturating_sub(3))
+        .map_or(caption.len(), |(i, _)| i)];
     let inner = width.saturating_sub(caption.chars().count() + 2);
     let border = Style::default().add_modifier(Modifier::BOLD);
-    let mut spans = vec![Span::styled(caption, cyan())];
+    let mut spans = Vec::with_capacity(segments.len() + 5);
+    spans.push(Span::styled(caption, cyan()));
     if inner == 0 {
         return Line::from(spans);
     }
     spans.push(Span::styled("[", border));
-    let label: Vec<char> = format!(" {label}").chars().collect();
-    let shown = &label[label.len().saturating_sub(inner)..];
-    for index in 0..inner {
-        let remaining = inner - index;
-        if remaining <= shown.len() {
-            let ch = shown[shown.len() - remaining];
-            spans.push(Span::styled(
-                ch.to_string(),
-                if ch == ' ' {
-                    Style::default()
-                } else {
-                    cyan_bold()
-                },
-            ));
-            continue;
+    let start = label
+        .char_indices()
+        .rev()
+        .nth(inner - 1)
+        .map_or(0, |(i, _)| i);
+    let label = &label[start..];
+    let room = inner - label.chars().count();
+    let mut edge = 0.0;
+    let mut filled = 0;
+    for &(share, style) in segments {
+        edge += share;
+        // Fill cells whose midpoint lies strictly before the segment boundary.
+        let end = ((edge * inner as f64 - 0.5).ceil() as usize).min(room.saturating_sub(1));
+        if end > filled {
+            spans.push(Span::styled("|".repeat(end - filled), style));
+            filled = end;
         }
-        let position = (index as f64 + 0.5) / inner as f64;
-        let mut edge = 0.0;
-        let mut style = Style::default();
-        for (share, segment) in segments {
-            edge += share;
-            if position < edge {
-                style = *segment;
-                break;
-            }
-        }
-        spans.push(Span::styled(
-            if style == Style::default() { " " } else { "|" },
-            style,
-        ));
     }
+    if room > filled {
+        spans.push(Span::raw(" ".repeat(room - filled)));
+    }
+    spans.push(Span::styled(label, cyan_bold()));
     spans.push(Span::styled("]", border));
     Line::from(spans)
 }
@@ -1304,11 +1199,6 @@ fn selected_style() -> Style {
     Style::default().fg(Color::Black).bg(Color::Cyan)
 }
 
-/// htop FUNCTION_BAR / FUNCTION_KEY.
-fn function_bar() -> Style {
-    Style::default().fg(Color::Black).bg(Color::Cyan)
-}
-
 fn function_key() -> Style {
     Style::default()
         .fg(Color::White)
@@ -1326,6 +1216,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn meter_preserves_segment_boundaries_and_clips_labels_from_left() {
+        assert_eq!(
+            meter("", &[(0.25, green())], "", 12).to_string(),
+            "[||        ]"
+        );
+        assert_eq!(
+            meter("", &[(1.0, green())], "12m34s", 5).to_string(),
+            "[34s]"
+        );
+    }
     #[test]
     fn meter_and_header_paint_styles() {
         let backend = TestBackend::new(40, 3);

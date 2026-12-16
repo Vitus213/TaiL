@@ -1,8 +1,4 @@
-//! Self-updater: resolves the latest `tailctl` tag from GitHub Releases
-//! via HTTP redirect (`https://github.com/Vitus213/TaiL/releases/latest`, avoiding
-//! GitHub REST API rate limits), downloads the release binary + `.sha256`,
-//! verifies SHA256 and `--version`, atomically installs to `~/.local/bin/tailctl`,
-//! and restarts `tailctl serve`.
+//! Self-updater via GitHub Releases redirect (avoids GitHub REST API rate limits).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -32,8 +28,6 @@ fn install_dir() -> Result<PathBuf> {
 }
 
 fn resolve_latest_tag() -> Result<String> {
-    // Follow the public releases/latest redirect -> .../releases/tag/vX.Y.Z
-    // (does not consume GitHub REST API rate limit).
     let latest_url = format!("https://github.com/{REPO}/releases/latest");
     let out = Command::new("curl")
         .args([
@@ -49,16 +43,17 @@ fn resolve_latest_tag() -> Result<String> {
         .output()
         .context("执行 curl 解析最新 tag 失败")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("解析最新版本失败: {}", err.trim());
+        bail!(
+            "解析最新版本失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     let effective = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let tag = effective
+    effective
         .rsplit_once("/tag/")
         .map(|(_, t)| t.trim_end_matches('/').to_owned())
         .filter(|t| !t.is_empty())
-        .with_context(|| format!("无法从跳转 URL 解析 tag: {effective}"))?;
-    Ok(tag)
+        .with_context(|| format!("无法从跳转 URL 解析 tag: {effective}"))
 }
 
 pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
@@ -94,7 +89,6 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
     eprintln!("downloading {bin_url} ...");
     download_file(&bin_url, &tmp)?;
 
-    // Verify SHA256 if `.sha256` asset is available.
     if let Ok(expected_raw) = fetch_text(&sha_url) {
         let expected = expected_raw
             .split_whitespace()
@@ -112,7 +106,6 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
     }
 
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-
     let ver_out = Command::new(&tmp)
         .arg("--version")
         .output()
@@ -123,10 +116,11 @@ pub fn run(check_only: bool, target_tag: Option<&str>) -> Result<()> {
     }
 
     fs::rename(&tmp, &dest).with_context(|| format!("替换 {} 失败", dest.display()))?;
-
-    let installed_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_owned();
-    println!("installed {} -> {}", installed_ver, dest.display());
-
+    println!(
+        "installed {} -> {}",
+        String::from_utf8_lossy(&ver_out.stdout).trim(),
+        dest.display()
+    );
     restart_local_web(&dest);
     Ok(())
 }
@@ -137,8 +131,10 @@ fn fetch_text(url: &str) -> Result<String> {
         .output()
         .context("执行 curl 失败")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("curl 请求失败: {}", err.trim());
+        bail!(
+            "curl 请求失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -172,8 +168,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     if !out.status.success() {
         bail!("sha256sum 计算失败");
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text
+    Ok(String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()
         .unwrap_or("")

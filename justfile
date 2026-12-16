@@ -12,9 +12,6 @@ build:
     cargo build
 
 
-# 编译 Rust-WASM 图表引擎
-wasm:
-    nix shell nixpkgs#lld -c rustc --edition=2024 --target wasm32-unknown-unknown --crate-type cdylib -C linker=wasm-ld -C opt-level=z -C lto=yes src/web/charts.rs -o src/web/charts.wasm
 # 运行测试
 test:
     cargo test
@@ -41,3 +38,11 @@ nix-update:
 
 clean:
     cargo clean
+
+# 在隔离环境验收 TaiL 原生和 Web 窗口，输出截图、日志和离线报告
+visual-check out='':
+    python3 scripts/visual-check.py {{quote(out)}}
+
+# 顺序验收两仓，生成一份总报告
+visual-check-all voiceless='../voiceless' out='':
+    python3 scripts/visual-check.py {{quote(out)}} --all {{quote(voiceless)}}

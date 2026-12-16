@@ -1,8 +1,9 @@
-//! Pure-Rust native Wayland windowing layer (zero C library dependencies).
+//! Pure-Rust native Wayland windowing layer (zero C GUI dependencies).
 //!
 //! Speaks `wl_compositor`, `wl_shm`, `xdg_wm_base`, `zxdg_decoration_manager_v1`,
-//! and `wl_seat` (pointer, scroll wheel, keyboard) directly over the Wayland Unix socket.
-//! Uses double-buffered memfd SHM pools and `wl_surface.frame` pacing for tear-free 60fps.
+//! `wp_fractional_scale_v1`, `wp_viewporter`, and `wl_seat` over the Wayland socket.
+//! Uses lazy double-buffered memfd SHM slots tracked via `wl_buffer.release`
+//! (single buffer memory when idle, tear-free swap during animations).
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -14,7 +15,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
@@ -24,7 +25,8 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use crate::gui::canvas::Canvas;
+use crate::ui::canvas::{Canvas, Frame};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
 pub enum InputEvent {
@@ -32,27 +34,30 @@ pub enum InputEvent {
     PointerDown { x: f32, y: f32, button: u32 },
     Scroll { dy: f32 },
     Key { keycode: u32 },
-    Resize { width: u32, height: u32, scale: f32 },
+    Resize,
     Close,
 }
 
 pub const BTN_LEFT: u32 = 0x110;
 pub const KEY_ESC: u32 = 1;
 pub const KEY_1: u32 = 2;
-pub const KEY_2: u32 = 3;
-pub const KEY_3: u32 = 4;
-pub const KEY_4: u32 = 5;
-pub const KEY_5: u32 = 6;
-pub const KEY_6: u32 = 7;
-pub const KEY_R: u32 = 19;
-pub const KEY_T: u32 = 20;
+pub const KEY_7: u32 = 8;
 pub const KEY_Q: u32 = 16;
+pub const KEY_R: u32 = 19;
+pub const KEY_P: u32 = 25;
+pub const KEY_T: u32 = 20;
+pub const KEY_ENTER: u32 = 28;
+pub const KEY_C: u32 = 46;
+pub const KEY_PAGEUP: u32 = 104;
+pub const KEY_PAGEDOWN: u32 = 109;
+pub const KEY_J: u32 = 36;
+pub const KEY_K: u32 = 37;
+pub const KEY_UP: u32 = 103;
 pub const KEY_LEFT: u32 = 105;
 pub const KEY_RIGHT: u32 = 106;
+pub const KEY_DOWN: u32 = 108;
 
 struct ShmBuffer {
-    _file: File,
-    _pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
     mmap: *mut u8,
     len: usize,
@@ -75,13 +80,17 @@ impl ShmBuffer {
     fn create(
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WaylandState>,
+        slot: usize,
         width: u32,
         height: u32,
+        format: wl_shm::Format,
     ) -> Result<Self> {
-        let stride = width * 4;
-        let len = (stride * height) as usize;
-        let name = c"tailctl-shm";
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        let stride = width.checked_mul(4).context("Wayland stride overflow")?;
+        let len = stride
+            .checked_mul(height)
+            .filter(|&n| n <= i32::MAX as u32)
+            .context("Wayland surface too large")? as usize;
+        let fd = unsafe { libc::memfd_create(c"tailctl-shm".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             bail!("memfd_create 失败: {}", std::io::Error::last_os_error());
         }
@@ -109,14 +118,14 @@ impl ShmBuffer {
             width as i32,
             height as i32,
             stride as i32,
-            wl_shm::Format::Argb8888,
+            format,
             qh,
-            (),
+            slot,
         );
 
+        // The buffer holds the server-side reference to the mapped storage.
+        pool.destroy();
         Ok(Self {
-            _file: file,
-            _pool: pool,
             buffer,
             mmap: mmap.cast(),
             len,
@@ -151,11 +160,11 @@ struct WaylandState {
     configured: bool,
     frame_ready: bool,
     closed: bool,
-    width: u32,
-    height: u32,
-    scale: f32,
+    frame: Frame,
+    format: wl_shm::Format,
     pointer_x: f32,
     pointer_y: f32,
+    buffer_busy: [bool; 2],
     events: Vec<InputEvent>,
 }
 
@@ -163,14 +172,24 @@ pub struct WaylandWindow {
     conn: Connection,
     queue: EventQueue<WaylandState>,
     state: WaylandState,
-    shm_buf: Option<ShmBuffer>,
+    slots: [Option<ShmBuffer>; 2],
+    last_present: Instant,
+}
+
+pub(super) fn free_slot(busy: [bool; 2]) -> Option<usize> {
+    busy.iter().position(|in_use| !in_use)
+}
+
+// Keep one reusable slot when the compositor has already released both.
+pub(super) fn spare_slot(busy: [bool; 2]) -> Option<usize> {
+    (0..2).rev().find(|&slot| !busy[slot])
 }
 
 impl WaylandWindow {
-    pub fn open(title: &str, app_id: &str, width: u32, height: u32) -> Result<Self> {
-        let conn = Connection::connect_to_env().context("无法连接到 Wayland 显示服务")?;
-        let display = conn.display();
-        let mut queue = conn.new_event_queue();
+    pub fn open(title: &str, app_id: &str, init_w: u32, init_h: u32) -> Result<Self> {
+        let conn = Connection::connect_to_env()
+            .context("无法连接 Wayland 合成器（请确认 WAYLAND_DISPLAY）")?;
+        let mut queue = conn.new_event_queue::<WaylandState>();
         let qh = queue.handle();
 
         let mut state = WaylandState {
@@ -192,19 +211,18 @@ impl WaylandWindow {
             configured: false,
             frame_ready: true,
             closed: false,
-            width,
-            height,
-            scale: 1.0,
+            frame: Frame::new(init_w, init_h, 1.),
+            format: wl_shm::Format::Argb8888,
             pointer_x: -1.0,
             pointer_y: -1.0,
+            buffer_busy: [false; 2],
             events: Vec::new(),
         };
 
-        let _registry = display.get_registry(&qh, ());
+        conn.display().get_registry(&qh, ());
         queue
             .roundtrip(&mut state)
             .context("Wayland registry roundtrip 失败")?;
-        // Second roundtrip to receive seat capabilities
         queue
             .roundtrip(&mut state)
             .context("Wayland seat roundtrip 失败")?;
@@ -232,7 +250,8 @@ impl WaylandWindow {
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         toplevel.set_title(title.to_owned());
         toplevel.set_app_id(app_id.to_owned());
-        toplevel.set_min_size(860, 560);
+        use crate::noctalia::{MIN_H, MIN_W};
+        toplevel.set_min_size(MIN_W as i32, MIN_H as i32);
 
         if let Some(mgr) = state.decoration_mgr.as_ref() {
             let dec = mgr.get_toplevel_decoration(&toplevel, &qh, ());
@@ -253,24 +272,19 @@ impl WaylandWindow {
             conn,
             queue,
             state,
-            shm_buf: None,
+            slots: [None, None],
+            last_present: Instant::now(),
         })
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        (self.state.width, self.state.height)
+    pub fn width(&self) -> u32 {
+        self.state.frame.width
     }
-
-    pub fn scale(&self) -> f32 {
-        self.state.scale
-    }
-
     pub fn is_closed(&self) -> bool {
         self.state.closed
     }
-
     pub fn frame_ready(&self) -> bool {
-        self.state.frame_ready
+        self.state.frame_ready && free_slot(self.state.buffer_busy).is_some()
     }
 
     pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<InputEvent>> {
@@ -293,51 +307,100 @@ impl WaylandWindow {
             self.queue.dispatch_pending(&mut self.state)?;
         }
 
+        if self.slots.iter().all(Option::is_some)
+            && self.last_present.elapsed() >= Duration::from_millis(600)
+            && let Some(slot) = spare_slot(self.state.buffer_busy)
+        {
+            self.slots[slot] = None;
+        }
         Ok(std::mem::take(&mut self.state.events))
     }
 
-    pub fn present(&mut self, canvas: &Canvas, request_next_frame: bool) -> Result<()> {
-        let Some(shm) = self.state.shm.as_ref() else {
-            return Ok(());
-        };
-        let Some(surface) = self.state.surface.as_ref() else {
-            return Ok(());
-        };
+    pub fn present(
+        &mut self,
+        request_next_frame: bool,
+        draw: impl FnOnce(&mut Canvas),
+    ) -> Result<()> {
+        let shm = self.state.shm.as_ref().context("missing wl_shm")?;
+        let surface = self.state.surface.as_ref().context("missing wl_surface")?;
         let qh = self.queue.handle();
-
-        let phys_w = canvas.phys_width();
-        let phys_h = canvas.phys_height();
-        let need_alloc = match &self.shm_buf {
-            Some(buf) => buf.width != phys_w || buf.height != phys_h,
-            None => true,
-        };
-        if need_alloc {
-            self.shm_buf = Some(ShmBuffer::create(shm, &qh, phys_w, phys_h)?);
+        let frame = &mut self.state.frame;
+        let (phys_w, phys_h) = frame.physical();
+        let slot = free_slot(self.state.buffer_busy).context("all Wayland buffers busy")?;
+        let target = &mut self.slots[slot];
+        if target
+            .as_ref()
+            .is_none_or(|b| (b.width, b.height) != (phys_w, phys_h))
+        {
+            *target = Some(ShmBuffer::create(
+                shm,
+                &qh,
+                slot,
+                phys_w,
+                phys_h,
+                self.state.format,
+            )?);
         }
-
-        if let Some(buf) = self.shm_buf.as_mut() {
-            canvas.blit_to_argb8888(buf.bytes_mut());
-            if let Some(vp) = self.state.viewport.as_ref() {
-                vp.set_destination(canvas.logical_width as i32, canvas.logical_height as i32);
-            } else {
-                surface.set_buffer_scale(canvas.scale.round().max(1.0) as i32);
+        let buf = target.as_mut().unwrap();
+        {
+            // Only a released buffer may be borrowed, and the borrow ends before attach.
+            let mut canvas = frame
+                .canvas(buf.bytes_mut())
+                .context("invalid SHM dimensions")?;
+            draw(&mut canvas);
+            if self.state.format == wl_shm::Format::Argb8888 {
+                canvas.convert_to_argb8888();
             }
-            surface.attach(Some(&buf.buffer), 0, 0);
-            surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
-            if request_next_frame {
-                self.state.frame_ready = false;
-                surface.frame(&qh, ());
-            }
-            surface.commit();
-            let _ = self.conn.flush();
         }
+        if let Some(vp) = self.state.viewport.as_ref() {
+            vp.set_destination(frame.width as i32, frame.height as i32);
+        } else {
+            surface.set_buffer_scale(frame.scale as i32);
+        }
+        self.state.buffer_busy[slot] = true;
+        surface.attach(Some(&buf.buffer), 0, 0);
+        surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        if request_next_frame {
+            self.state.frame_ready = false;
+            surface.frame(&qh, ());
+        }
+        surface.commit();
+        self.last_present = Instant::now();
+        let _ = self.conn.flush();
         Ok(())
     }
 }
+
+delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
+impl Dispatch<wl_shm::WlShm, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format {
+            format: WEnum::Value(wl_shm::Format::Abgr8888),
+        } = event
+        {
+            state.format = wl_shm::Format::Abgr8888;
+        }
+    }
+}
+delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(WaylandState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(WaylandState: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+delegate_noop!(WaylandState: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(WaylandState: ignore wp_viewporter::WpViewporter);
+delegate_noop!(WaylandState: ignore wp_viewport::WpViewport);
+
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        registry: &wl_registry::WlRegistry,
+        reg: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &(),
         _: &Connection,
@@ -350,90 +413,35 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         } = event
         {
             match interface.as_str() {
-                "wl_compositor" => {
-                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(3), qh, ()));
-                }
+                "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(3), qh, ())),
                 "zxdg_decoration_manager_v1" => {
-                    state.decoration_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.decoration_mgr = Some(reg.bind(name, version.min(1), qh, ()));
                 }
                 "wp_fractional_scale_manager_v1" => {
-                    state.fractional_scale_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.fractional_scale_mgr = Some(reg.bind(name, version.min(1), qh, ()));
                 }
-                "wp_viewporter" => {
-                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "wl_seat" => {
-                    state.seat = Some(registry.bind(name, version.min(5), qh, ()));
-                }
+                "wp_viewporter" => state.viewporter = Some(reg.bind(name, version.min(1), qh, ())),
+                "wl_seat" => state.seat = Some(reg.bind(name, version.min(5), qh, ())),
                 _ => {}
             }
         }
     }
 }
 
-impl Dispatch<wl_compositor::WlCompositor, ()> for WaylandState {
+impl Dispatch<wl_buffer::WlBuffer, usize> for WaylandState {
     fn event(
-        _: &mut Self,
-        _: &wl_compositor::WlCompositor,
-        _: wl_compositor::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_shm::WlShm, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm::WlShm,
-        _: wl_shm::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_shm_pool::WlShmPool, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm_pool::WlShmPool,
-        _: wl_shm_pool::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Event,
-        _: &(),
+        event: wl_buffer::Event,
+        slot: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(event, wl_buffer::Event::Release) && *slot < state.buffer_busy.len() {
+            state.buffer_busy[*slot] = false;
+        }
     }
 }
 
@@ -455,14 +463,14 @@ impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WaylandState {
     fn event(
         _: &mut Self,
-        wm_base: &xdg_wm_base::XdgWmBase,
+        wm: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
+            wm.pong(serial);
         }
     }
 }
@@ -470,14 +478,14 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WaylandState {
 impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        xdg_surface: &xdg_surface::XdgSurface,
+        xs: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            xdg_surface.ack_configure(serial);
+            xs.ack_configure(serial);
             state.configured = true;
         }
     }
@@ -493,19 +501,11 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
-                if width > 0 && height > 0 {
-                    let w = width as u32;
-                    let h = height as u32;
-                    if w != state.width || h != state.height {
-                        state.width = w;
-                        state.height = h;
-                        state.events.push(InputEvent::Resize {
-                            width: w,
-                            height: h,
-                            scale: state.scale,
-                        });
-                    }
+            xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
+                let (w, h) = (width as u32, height as u32);
+                if w != state.frame.width || h != state.frame.height {
+                    state.frame = Frame::new(w, h, state.frame.scale);
+                    state.events.push(InputEvent::Resize);
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -514,42 +514,6 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
             }
             _ => {}
         }
-    }
-}
-
-impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-        _: zxdg_decoration_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
-        _: zxdg_toplevel_decoration_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-        _: wp_fractional_scale_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -564,39 +528,16 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WaylandState 
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let next = (scale as f32 / 120.0).clamp(1.0, 4.0);
-            if (next - state.scale).abs() > 0.001 {
-                state.scale = next;
-                state.events.push(InputEvent::Resize {
-                    width: state.width,
-                    height: state.height,
-                    scale: next,
-                });
+            let next = if state.viewport.is_some() {
+                next
+            } else {
+                next.round()
+            };
+            if (next - state.frame.scale).abs() > 0.001 {
+                state.frame = Frame::new(state.frame.width, state.frame.height, next);
+                state.events.push(InputEvent::Resize);
             }
         }
-    }
-}
-
-impl Dispatch<wp_viewporter::WpViewporter, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wp_viewporter::WpViewporter,
-        _: wp_viewporter::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wp_viewport::WpViewport, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &wp_viewport::WpViewport,
-        _: wp_viewport::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -659,25 +600,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Button {
                 button,
-                state: WEnum::Value(btn_state),
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                 ..
-            } => match btn_state {
-                wl_pointer::ButtonState::Pressed => {
-                    state.events.push(InputEvent::PointerDown {
-                        x: state.pointer_x,
-                        y: state.pointer_y,
-                        button,
-                    });
-                }
-                _ => {}
-            },
+            } => state.events.push(InputEvent::PointerDown {
+                x: state.pointer_x,
+                y: state.pointer_y,
+                button,
+            }),
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
                 ..
-            } => {
-                state.events.push(InputEvent::Scroll { dy: value as f32 });
-            }
+            } => state.events.push(InputEvent::Scroll { dy: value as f32 }),
             _ => {}
         }
     }

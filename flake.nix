@@ -13,6 +13,7 @@
       ];
       forAllSystems = lib.genAttrs systems;
       version = (lib.importTOML ./Cargo.toml).package.version;
+      testFonts = pkgs: pkgs.makeFontsConf { fontDirectories = [ pkgs.maple-mono.NF-CN-unhinted ]; };
     in
     {
       packages = forAllSystems (
@@ -26,8 +27,11 @@
             src = lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.wayland ];
+            nativeCheckInputs = [
+              pkgs.fontconfig
+              pkgs.python3
+            ];
+            FONTCONFIG_FILE = testFonts pkgs;
 
             meta = {
               description = "Event-driven niri time tracker and ActivityWatch terminal dashboard";
@@ -59,7 +63,10 @@
         in
         {
           default = pkgs.mkShell {
+            FONTCONFIG_FILE = testFonts pkgs;
             packages = with pkgs; [
+              fontconfig
+              python3
               rust-analyzer
               rustfmt
               clippy

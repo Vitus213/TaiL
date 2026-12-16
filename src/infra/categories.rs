@@ -1,7 +1,4 @@
-//! Persistent custom app category store (`~/.config/tailctl/categories.json`).
-//!
-//! Combines automatic `.desktop` / heuristic recommendations with user overrides
-//! toggled via checkboxes in the TaiL GUI.
+//! Persistent custom app category & daily goal store (`~/.config/tailctl/categories.json`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,9 +7,26 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::icons::IconResolver;
+use crate::infra::icons::IconResolver;
 
 pub const DEFAULT_GROUPS: [&str; 6] = ["开发", "浏览", "沟通", "文档", "影音", "其他"];
+
+fn default_goal_hours() -> f32 {
+    6.0
+}
+
+fn default_scheme() -> String {
+    crate::noctalia::SCHEMES[0].into()
+}
+
+fn read_scheme<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let id = String::deserialize(input)?;
+    Ok(if crate::noctalia::SCHEMES.contains(&id.as_str()) {
+        id
+    } else {
+        default_scheme()
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CategoryConfig {
@@ -21,6 +35,13 @@ pub struct CategoryConfig {
     /// Explicit user assignments: `app_id -> category_name`.
     #[serde(default)]
     pub assignments: BTreeMap<String, String>,
+    /// Daily active target hours (default 6.0h, shown as goal line on 7d chart & topbar).
+    #[serde(default = "default_goal_hours")]
+    pub daily_goal_hours: f32,
+    #[serde(default = "default_scheme", deserialize_with = "read_scheme")]
+    pub scheme: String,
+    #[serde(default)]
+    pub light: bool,
 }
 
 impl Default for CategoryConfig {
@@ -28,6 +49,9 @@ impl Default for CategoryConfig {
         Self {
             groups: DEFAULT_GROUPS.iter().map(|s| (*s).to_owned()).collect(),
             assignments: BTreeMap::new(),
+            daily_goal_hours: default_goal_hours(),
+            scheme: default_scheme(),
+            light: false,
         }
     }
 }
@@ -61,6 +85,7 @@ impl CategoryConfig {
         if cfg.groups.is_empty() {
             cfg.groups = DEFAULT_GROUPS.iter().map(|s| (*s).to_owned()).collect();
         }
+        cfg.daily_goal_hours = cfg.daily_goal_hours.clamp(1.0, 16.0);
         cfg
     }
 
@@ -76,6 +101,21 @@ impl CategoryConfig {
         Ok(())
     }
 
+    /// Daily active target in seconds.
+    pub fn daily_goal_seconds(&self) -> f64 {
+        (self.daily_goal_hours.clamp(1.0, 16.0) as f64) * 3600.0
+    }
+
+    /// Cycles daily goal through practical presets: 4h -> 6h -> 8h -> 10h -> 4h.
+    pub fn cycle_daily_goal(&mut self) {
+        self.daily_goal_hours = match self.daily_goal_hours.round() as u32 {
+            ..=4 => 6.0,
+            5..=6 => 8.0,
+            7..=8 => 10.0,
+            _ => 4.0,
+        };
+    }
+
     /// Resolves effective category for an app: user override first, else automatic recommendation.
     pub fn category_for(&self, app_id: &str, icons: &IconResolver) -> String {
         if let Some(assigned) = self.assignments.get(app_id)
@@ -86,14 +126,10 @@ impl CategoryConfig {
         icons.resolve_meta(app_id).category
     }
 
-    /// Returns true if `app_id` currently belongs to `group` (either via user assignment or recommendation).
     pub fn is_in_group(&self, app_id: &str, group: &str, icons: &IconResolver) -> bool {
         self.category_for(app_id, icons) == group
     }
 
-    /// Toggles membership of `app_id` in `group`:
-    /// - If currently in `group`, moves to `"其他"` (or unassigns if `group == "其他"`).
-    /// - Otherwise explicitly assigns `app_id -> group`.
     pub fn toggle_membership(&mut self, app_id: &str, group: &str, icons: &IconResolver) {
         if !self.groups.iter().any(|g| g == group) {
             self.groups.push(group.to_owned());
@@ -110,14 +146,17 @@ impl CategoryConfig {
         }
     }
 
-    /// Applies automatic recommendations for all provided apps (filling assignments explicitly).
-    pub fn apply_recommendations(&mut self, app_ids: &[String], icons: &IconResolver) {
+    pub fn apply_recommendations<'a>(
+        &mut self,
+        app_ids: impl IntoIterator<Item = &'a str>,
+        icons: &IconResolver,
+    ) {
         for app_id in app_ids {
             let rec = icons.resolve_meta(app_id).category;
             if !self.groups.iter().any(|g| g == &rec) {
                 self.groups.push(rec.clone());
             }
-            self.assignments.insert(app_id.clone(), rec);
+            self.assignments.insert(app_id.to_owned(), rec);
         }
     }
 }
@@ -127,25 +166,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_and_recommend_categories_persist_cleanly() {
+    fn toggle_recommend_and_goal_cycle_work() {
         let icons = IconResolver::new();
         let mut cfg = CategoryConfig::default();
 
-        // Default recommendation for zen is 浏览
         assert_eq!(cfg.category_for("zen", &icons), "浏览");
         assert!(cfg.is_in_group("zen", "浏览", &icons));
 
-        // Toggle zen into 开发
         cfg.toggle_membership("zen", "开发", &icons);
         assert_eq!(cfg.category_for("zen", &icons), "开发");
-        assert!(cfg.is_in_group("zen", "开发", &icons));
 
-        // Toggle zen off 开发 -> moves to 其他
         cfg.toggle_membership("zen", "开发", &icons);
         assert_eq!(cfg.category_for("zen", &icons), "其他");
 
-        // Re-apply recommendations restores 浏览
-        cfg.apply_recommendations(&["zen".to_owned()], &icons);
+        cfg.apply_recommendations(["zen"], &icons);
         assert_eq!(cfg.category_for("zen", &icons), "浏览");
+
+        assert_eq!(cfg.daily_goal_hours, 6.0);
+        cfg.cycle_daily_goal();
+        assert_eq!(cfg.daily_goal_hours, 8.0);
+        cfg.cycle_daily_goal();
+        assert_eq!(cfg.daily_goal_hours, 10.0);
+        cfg.cycle_daily_goal();
+        assert_eq!(cfg.daily_goal_hours, 4.0);
+    }
+}
+
+#[test]
+fn noctalia_schemes_config() {
+    let legacy = r#"{"groups":["开发"],"assignments":{"test":"开发"},"daily_goal_hours":8}"#;
+    let cfg: CategoryConfig = serde_json::from_str(legacy).unwrap();
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(json["scheme"], "default");
+    assert_eq!(json["light"], false);
+    for id in crate::noctalia::SCHEMES.into_iter().chain(["unknown"]) {
+        let mut saved = json.clone();
+        saved["scheme"] = id.into();
+        saved["light"] = true.into();
+        let cfg: CategoryConfig = serde_json::from_value(saved).unwrap();
+        let restored = serde_json::to_value(cfg).unwrap();
+        assert_eq!(
+            restored["scheme"],
+            if id == "unknown" { "default" } else { id }
+        );
+        assert_eq!(restored["light"], true);
+        assert_eq!(restored["assignments"]["test"], "开发");
+        assert_eq!(restored["daily_goal_hours"], 8.0);
     }
 }
