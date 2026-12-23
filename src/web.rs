@@ -16,6 +16,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use self::query::{fallback_monogram_svg, parse_query, url_decode};
+use crate::domain::{OverviewHeatRange, TokenRange};
+use crate::infra::categories::CategoryConfig;
 use crate::service::DashboardService;
 
 pub fn run(listen: String, service: DashboardService) -> Result<()> {
@@ -67,6 +69,19 @@ fn handle(mut stream: TcpStream, service: &DashboardService) -> Result<()> {
     response.send(&mut stream, method == "HEAD")
 }
 
+fn token_heat_ramp_values(palette: &crate::noctalia::Palette) -> [u32; 5] {
+    let lagoon = matches!(palette.accent, 0x69dfedff | 0x026075ff);
+    let target = if lagoon { palette.mint } else { palette.blue };
+    [6, 28, 52, 76, 100].map(|percent| {
+        let channel = |shift: u32| {
+            let left = (palette.card >> shift) & 255;
+            let right = (target >> shift) & 255;
+            ((left * (100 - percent) + right * percent) / 100) << shift
+        };
+        channel(24) | channel(16) | channel(8) | (palette.card & 255)
+    })
+}
+
 fn dashboard_html() -> &'static str {
     use crate::noctalia::{R_CARD, R_PILL, R_ROW, SCHEME_LABELS, SCHEMES, palette};
     static HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -86,7 +101,8 @@ fn dashboard_html() -> &'static str {
                     ":root[data-scheme={id}][data-mode={mode}]{{color-scheme:{mode};"
                 )
                 .unwrap();
-                for (name, value) in [
+                let token_heat = token_heat_ramp_values(&p);
+                let mut vars = vec![
                     ("bg", p.bg),
                     ("panel", p.card),
                     ("row", p.card_2),
@@ -108,7 +124,25 @@ fn dashboard_html() -> &'static str {
                     ("amber", p.amber),
                     ("rose", p.rec),
                     ("error", p.err),
-                ] {
+                    ("heat-0", p.heat[0]),
+                    ("heat-1", p.heat[1]),
+                    ("heat-2", p.heat[2]),
+                    ("heat-3", p.heat[3]),
+                    ("heat-4", p.heat[4]),
+                ];
+                for (index, value) in token_heat.into_iter().enumerate() {
+                    vars.push((
+                        match index {
+                            0 => "token-heat-0",
+                            1 => "token-heat-1",
+                            2 => "token-heat-2",
+                            3 => "token-heat-3",
+                            _ => "token-heat-4",
+                        },
+                        value,
+                    ));
+                }
+                for (name, value) in vars {
                     write!(css, "--{name}:#{value:08x};").unwrap();
                 }
                 css.push('}');
@@ -169,6 +203,19 @@ fn route(service: &DashboardService, target: &str) -> Result<Response> {
         }
         "/api/bar" => Response::json(&service.load_bar_summary(date, false)?),
         "/api/tokens" => Response::json(&service.load_tokens(date, refresh)),
+        "/api/tokens/history" => {
+            let range = param("range")
+                .and_then(TokenRange::parse)
+                .unwrap_or_default();
+            Response::json(&service.load_token_history(date, range, refresh))
+        }
+        "/api/overview/heatmap" => {
+            let range = param("range")
+                .and_then(OverviewHeatRange::parse)
+                .unwrap_or_default();
+            let goal_seconds = CategoryConfig::load().daily_goal_seconds();
+            Response::json(&service.load_overview_heatmap(date, range, goal_seconds, refresh))
+        }
         "/api/export.csv" => Ok(Response::new(
             "text/csv",
             service.load_csv(date)?.into_bytes(),
@@ -219,6 +266,32 @@ struct Response {
     body: Cow<'static, [u8]>,
 }
 
+#[cfg(test)]
+mod history_route_tests {
+    use super::*;
+
+    #[test]
+    fn history_query_defaults_and_theme_heat_variables_are_present() {
+        let query = parse_query("");
+        let date = query
+            .get("date")
+            .and_then(|value| value.parse::<NaiveDate>().ok())
+            .unwrap_or_else(|| Local::now().date_naive());
+        let range = query
+            .get("range")
+            .and_then(|value| TokenRange::parse(value))
+            .unwrap_or_default();
+        let refresh = query.get("refresh") == Some(&"1".to_owned());
+        assert_eq!(date, Local::now().date_naive());
+        assert_eq!(range, TokenRange::Day);
+        assert!(!refresh);
+        let html = dashboard_html();
+        for level in 0..=4 {
+            assert!(html.contains(&format!("--heat-{level}:")));
+            assert!(html.contains(&format!("--token-heat-{level}:")));
+        }
+    }
+}
 impl Response {
     fn new(mime: &'static str, body: impl Into<Cow<'static, [u8]>>) -> Self {
         Self {

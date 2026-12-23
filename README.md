@@ -73,6 +73,62 @@ inputs.tailctl = {
 | `services.tailctl.hostname` | `null` | bucket 主机名，默认系统 hostname |
 | `services.tailctl.extraOptions` | `[]` | 追加给 `tailctl watch` 的参数 |
 
+### 个人数据归档（`tailctl archive`）
+
+`tailctl archive` 把 ActivityWatch、Magpie、agy 与已观测额度汇总为经过隐私清理、可入 git 的
+每日归档，并重建月度/年度 rollups。内容不变时不重写文件，因此重复运行是幂等的。
+
+```
+tailctl archive                                    # 最近 2 天，写到默认目录
+tailctl archive --date 2026-12-16                  # 指定单日
+tailctl archive --days 14                          # 最近 14 天
+tailctl archive --backfill-days 365                # 回填到最早的真实数据日为止
+tailctl archive --dir ~/work/VitusData/tail --commit --push --json
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--dir PATH` | 归档根目录；优先级高于 `TAILCTL_ARCHIVE_DIR` |
+| `--date` / `--days N` / `--backfill-days N` | 单日 / 最近 N 天（默认 2）/ 回填 N 天，起点不早于最早的 AW、Magpie 或 agy 数据 |
+| `--commit` | 有变更时 `git add -- .` 并提交 `chore(tail): archive <日期>` |
+| `--push` | 配置了上游时先 `pull --rebase --autostash` 再 `push`；无上游则跳过 |
+| `--json` | 输出摘要：`dates_archived`、`files_written`、`rollups_updated`、`committed`、`pushed` |
+
+目录解析顺序：`--dir` → 非空的 `TAILCTL_ARCHIVE_DIR`（目录可以尚不存在）→ `$HOME/work/VitusData/tail`
+→ `work/VitusData/tail`。目录布局：
+
+```
+VitusData/tail/
+├── schema.json                         # 版本、Top-K 上限与已知主机
+├── daily/hosts/<host>/<YYYY>/<YYYY-MM-DD>.json   # 屏幕、分类、应用、域名、agy Token、日终额度
+├── daily/shared/magpie/<YYYY>/<YYYY-MM-DD>.json  # 跨主机共享的 Magpie Token 与日终额度
+└── rollups/<YYYY>-<MM>.json, <YYYY>.json, <YYYY>.md   # 每次运行从全部日文件重建
+```
+
+归档只保留小写主机名、应用名、模型、agent 和额度窗口的静态信息；窗口标题、URL 协议、路径、
+查询串、userinfo、邮箱和原始额度报错都不会写入。`TAILCTL_ARCHIVE_IGNORE_DOMAINS`（逗号分隔，
+精确匹配或子域后缀）把匹配的域名折叠进 `web_other_seconds`。
+
+`tailctl serve` 与原生看板在 live 数据缺少历史日时读取 `TAILCTL_ARCHIVE_DIR` 下的归档：Token
+热力图补齐缺失日期的 Token，「活动节奏」热力图（`GET /api/overview/heatmap?date=YYYY-MM-DD&range=year|month`）
+补齐屏幕秒数并计入其他主机。本机已有的 live 日期保持权威，`/api/bar` 不读取归档。
+
+Home Manager 模块可用定时任务代替手动运行：
+
+```nix
+services.tailctl.archive = {
+  enable = true;
+  dir = "%h/work/VitusData/tail";   # 应是独立的 git 仓库
+  onCalendar = [ "00:10" "23:30" ];
+  commit = true;
+  push = true;
+};
+```
+
+生成 `systemd.user.timers.tailctl-archive`（`Persistent = true`，随机延迟 3 分钟）与
+`tailctl-archive.service`（`Type=oneshot`，沿用 `server.url`、`hostname` 与 `web.magpieHost`）。
+查看状态：`systemctl --user list-timers tailctl-archive.timer`。
+
 其他发行版：`nix run github:Vitus213/TaiL`，或自行运行 `aw-server-rust` 后执行
 `tailctl watch --server http://127.0.0.1:5600`。
 
@@ -83,8 +139,9 @@ tailctl open              # 一键打开或聚焦纯 Rust 原生 Wayland 仪表�
 tailctl gui               # 前台启动原生 Wayland 仪表盘
 tailctl update            # 从 GitHub Releases 更新到 ~/.local/bin/tailctl（不依赖 Nix 重建）
 tailctl update --check    # 仅检查最新版本
-tailctl status --json     # JSON 摘要（含今日活跃时长、Top 应用、Magpie Token）
+tailctl status --json     # JSON 摘要（含今日活跃时长、Top 应用、Magpie 与 agy Token）
 tailctl quota             # 手动查询当前 agy 账号和 Magpie 各 provider 额度，支持 --json
+tailctl quota --cached    # 纯本地离线读取最新缓存（可跨午夜回退并标记已过期窗口），支持 --json/--rings
 tailctl quota --passive   # 使用本机 AG 记录，同步 Magpie，不调用 agy
 tailctl quota --date 2026-12-16  # 仅读取指定日期的本机记录，支持 --json
 tailctl export > apps.csv # 导出当日应用时长、分类和占比
@@ -92,19 +149,43 @@ tailctl export --date 2026-12-06 --json > day.json  # 含时间轨迹和 Token �
 tailctl serve             # 可选：启动本地 Web/HTTP API 服务（127.0.0.1:5678）
 tailctl tui               # 终端看板（默认今天）
 tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
+tailctl archive           # 归档最近两天（默认目录，见下）
 ```
 
 原生看板用 `1` 到 `7` 切换视图。点击分类图例筛选应用，点击域名筛选页面，点击七日趋势切换日期。管理页可勾选应用分组和查看采集心跳。顶栏目标按 4、6、8、10 小时循环，随分组保存在 `~/.config/tailctl/categories.json`。点击「导出 CSV」会写入 `$XDG_DATA_HOME/tailctl/exports/`，默认位于 `~/.local/share/`。Web 也支持 `GET /api/export.csv?date=YYYY-MM-DD`。
 
+按 `Ctrl+W` 或点击左下角的 × 关闭看板，后台采集继续运行。
+
+### 活动节奏热力图
+
+Web 概览页在四个指标卡下方是「活动节奏」卡，按天同时展示屏幕时长和 Token 用量：每个格子沿对角线一分为二，左上为屏幕时长，右下为 Token，两维各自按非零天数的分位数分五档取色，互不压缩。`双维` / `时长` / `Token` 切换只重绘不重新请求；`年` 显示近一年按周排列的日历格，`月` 显示当月日历与「周节奏」每周小计。悬停查看该日的时长和 Token，点击今天及以前的任意一天切换到该日，切换区间时保留已显示的热力图。右侧是区间内屏幕总时长、达标天数、Token 总量、活跃天数、日均和协同天数。
+
+ActivityWatch 的按日活跃时长缓存在 `$XDG_CACHE_HOME/tailctl/aw-history-<标识>.json`（`0600`），只保存日期到秒数的映射，不含窗口标题、应用或网址；今天的数据始终实时计算。接口为 `GET /api/overview/heatmap?date=YYYY-MM-DD&range=year|month`，ActivityWatch 不可达时仅返回 Token 维度。
+
+### Token 热力图
+
+原生看板和 Web 的「Token」页顶部是按天汇总的 Token 热力图，颜色由少到多分五档，按可见天数的分位数取档，个别高峰日不会压平其余日期。悬停查看日期、Token 数、请求数和缓存命中率，点击任意一天切换到该日。右侧是所选区间的总量、请求数、活跃天数、输入 / 输出、日均与峰值，下方依次是所选日期的 24 小时分布、区间趋势、模型和 Agent 占比。
+
+右上角的 `1天` / `7天` / `1月` / `1年` 切换统计区间，默认 `1天`：
+
+| 区间 | 趋势 | 热力图 |
+| --- | --- | --- |
+| `1天` | 最近七天 | 近一年按周排列的日历格 |
+| `7天` | 最近七天 | 同上，标出最近七天 |
+| `1月` | 本月每日 | 本月日历与每周小计 |
+| `1年` | 近 12 月 | 近一年按周排列的日历格 |
+
+Magpie 与 Antigravity 的按天汇总分别缓存在 `$XDG_CACHE_HOME/tailctl/magpie-history-<标识>.json` 和 `agy-history-<标识>.json`（`0600`），只保存日期、模型、Agent 和计数，不保存会话 ID、文件路径或对话内容。Web 接口为 `GET /api/tokens/history?date=YYYY-MM-DD&range=day|week|month|year`。
+
 点击顶栏日期或按 `C` 打开日历。左右键移动一天，上下键移动一周，`Page Up` / `Page Down` 翻月。点击日期或按 `Enter` 加载，按 `Esc` 或点击外部取消。`T` 回到今天，`R` 刷新看板。
 
-在 Noctalia 状态栏的 TaiL 时钟上悬停，可查看今日环图、应用排行、Token 用量和各账户的剩余额度。每个小环表示一个窗口内的剩余比例，5h 和 7d 分别表示 5 小时和 7 天。停用、过期与未知不显示为 0%。悬停圆环可看精确比例和重置时间，点击任一圆环刷新全部额度。悬停额度标题查看两侧采样时间，点击钱包图标查看账户余额，点击圆环图标切回。进入预览可滚动，移出后自动收起。左键点击状态栏时钟打开或聚焦原生看板，右键刷新活动摘要。预览右上角的刷新图标会同时更新活动和额度。
+在 Noctalia 状态栏的 TaiL 时钟上悬停，可查看今日环图、应用排行、Token 用量和各账户的剩余额度。每个小环表示一个窗口内的剩余比例，下方直接展示紧凑的本地重置时间（当日 `HH:MM`、次日 `明HH:MM`、其余 `MM-DD`），5h 和 7d 分别表示 5 小时和 7 天。5h 停用且同组周额度为零时显示「周耗尽」并沿用周重置时间，其他停用显示「停用」，登录失效或上游异常分别以琥珀色圆环显示「需重登」或「异常」（不保存原始报错或账号标识），未提供的窗口显示「—」。悬停查看原因、精确比例或完整本地重置时间，点击任一圆环刷新全部额度。悬停额度标题查看两侧采样时间，点击钱包图标查看账户余额，点击圆环图标切回。进入预览可滚动，移出后自动收起。左键点击状态栏时钟打开或聚焦原生看板，右键刷新活动摘要。预览右上角的刷新图标会同时更新活动和额度。
 
 专注分是回顾用的估算值。活跃占比占 45 分，最长连续窗口使用时间占 35 分（1 小时封顶），切换频率占 20 分。窗口间隔超过 3 分钟开始新段，满 15 分钟计入长专注。同一时段的重叠窗口只计算一次，窗口之间的空隙不计时。轨迹依据窗口记录，可能包含离开电脑的时间。活跃时长另按 AFK 交集计算。
 
 ### Antigravity 和 Magpie 额度
 
-右键点击 Magpie 的 Codex 圆环，可查看该账号的重置卡数量和到期时间、当前额度窗口的自然重置时间及订阅到期时间。时间按本机时区显示，多张卡按到期先后排列。缺少数据时显示「未提供」。右键只查看记录，不消耗重置卡。点返回箭头回到圆环，左键点击圆环仍可刷新。TaiL 不保存卡片 ID。
+右键点击 Magpie 的 Codex 圆环，可查看该账号的重置卡数量和到期时间、当前额度窗口的自然重置时间及订阅到期时间。时间按本机时区显示，多张卡按到期先后排列。Noctalia 打开详情、左键点击 Codex 环或完成用卡后会通过 `tailctl quota --refresh-codex` 请求最新额度。查询不会用卡。未返回卡数显示「—」，零张显示「0 张」，两者均隐藏卡片到期行。刷新失败时标记缓存并禁用用卡。点返回箭头回到圆环，左键点击圆环仍可刷新。TaiL 不保存卡片 ID。
 
 用卡时，点击详情右上角的票券图标，核对账号、当前剩余额度和最早到期的卡。点叉号或移出并关闭悬浮窗即可取消。只有点击确认页的红色对勾才会提交，消耗 1 张卡并重置该账号当前所有额度窗口，无法撤销。确认后在配置的 Magpie 主机上调用 `magpie quota reset`，需要支持 `--card` 的版本。账号或卡片无法核实时不会确认。提交后自动刷新额度，结果未知时请先核对 Magpie，TaiL 不会自动重试。
 
@@ -112,13 +193,13 @@ tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
 
 在原生看板按 `7` 查看各来源，滚动可看全部账户。今天的页面可按 `R` 或点「查询最新额度」，等同于 `tailctl quota`。时钟划过触发的自动查询和手动查询都使用[官方 `agy usage --json`](https://antigravity.google/docs/cli/commands/usage.md)，可能联网。需要已登录的官方 Antigravity CLI 和 GNU `timeout`。命令从 agy 1.5.22 起提供，建议用 [1.5.28 或更新版](https://antigravity.google/docs/changelog.md)以区分余额未知和零。Gemini API Key 登录不支持此查询。
 
-原生看板今天的额度页自动更新时使用 `tailctl quota --passive` 的取数方式。Antigravity 只读本机记录。TaiL 默认通过 SSH 在 `j1900` 运行 `curl`，只读查询已运行的 Magpie 网关 `GET http://127.0.0.1:3425/v1/magpie/quotas`，无需导入登录信息或提供密钥。需要网关在默认端口允许本机查询。可用 `--magpie-host local` 或 `TAILCTL_MAGPIE_HOST` 切换主机，设 `TAILCTL_MAGPIE_DISABLE=1` 关闭 Magpie。Magpie 快照在一分钟内复用。查询失败时提示并保留当日可用记录。两个来源的采样时间分别显示。`--date` 只读本地历史，`--rings DIR` 额外生成供 Noctalia 使用的 2x PNG 并输出 JSON。
+原生看板今天的额度页自动更新时使用 `tailctl quota --passive` 的取数方式。Antigravity 只读本机记录。TaiL 默认通过 SSH 在 `j1900` 运行 `curl`，只读查询已运行的 Magpie 网关 `GET http://127.0.0.1:3425/v1/magpie/quotas`，无需导入登录信息或提供密钥。需要网关在默认端口允许本机查询。可用 `--magpie-host local` 或 `TAILCTL_MAGPIE_HOST` 切换主机，设 `TAILCTL_MAGPIE_DISABLE=1` 关闭 Magpie。Magpie 快照在一分钟内复用。查询失败时提示并保留当日可用记录。两个来源的采样时间分别显示。`--cached` 纯本地只读加载最新缓存（零网络/零子进程，跨午夜未同步时自动回退前一日快照并按当前时间标记已过期窗口），`--date` 只读指定日期的本地历史，`--rings DIR` 额外生成供 Noctalia 使用的 2x PNG 并输出 JSON。
 
 同一 provider 的多个账号按登录标识排序编号，账号增删后编号可能变化。若没有账号名的 `glm` 套餐与唯一一个智谱账号的套餐、到期日、每个窗口的读数和重置时间完全相同，且有明确的周重置时间，TaiL 只展示该智谱账号的额度，保留余额。此操作不会更改 Magpie 配置。
 
 只保存序号和额度数据，不保存登录名。Magpie 每日快照保存在 `$XDG_STATE_HOME/tailctl/magpie-<来源标识>/`。JSON 中的 `magpie` 为独立记录，原顶层 `windows` 仍属于 Antigravity。只提供余额的账户保留币种和金额。没有总限额时无法推算百分比。
 
-[个人套餐](https://antigravity.google/docs/plans.md)按工作量和模型组计算。每周、5 小时等限制各自生效，不能相加或换算成 Token 数。周额度耗尽时，短窗口可能显示「已停用」。只能看到数量时显示剩余数量。未返回每日窗口时，固定日限额未知。另购 AI credits 独立计费。
+[个人套餐](https://antigravity.google/docs/plans.md)按工作量和模型组计算。每周、5 小时等限制各自生效，不能相加或换算成 Token 数。周额度耗尽时，5 小时窗口可能暂停。只能看到数量时显示剩余数量。未返回每日窗口时，固定日限额未知。另购 AI credits 独立计费。
 
 **当日观测消耗**从本地日期的首次采样开始。只累计同一额度桶、同一有效重置时间内观测到的余额下降。例如从 85% 降到 60% 记为 25 个百分点。跨重置的两次采样不作差，漏采和首次记录之前的消耗无法补齐。「—」表示没有可比数据。若同一窗口内余额回升，按 `R` 确认新余额后继续累计。仅靠状态行可能少计这部分消耗，因为并行会话可能重复上报旧余额。切换日期仅显示当时的快照，重置后需重新查询。
 
@@ -171,7 +252,13 @@ tailctl watch --idle 180  # 采集器（由 systemd 用户服务启动）
 
 ## 数据与隐私
 
-Magpie 默认通过 SSH 在 `j1900` 运行 Python 3 聚合脚本。可用 `TAILCTL_MAGPIE_HOST=local` 和 `TAILCTL_MAGPIE_PATH` 指定本机日志，或设 `TAILCTL_MAGPIE_DISABLE=1` 禁用。最近一次成功的汇总会写入 `$XDG_CACHE_HOME/tailctl/`（默认 `~/.cache/tailctl/`），20 秒内可复用。JSON 报表和 HTTP 接口可能含窗口标题及网页地址，请只在受信任的环境分享。
+Magpie 默认通过 SSH 在 `j1900` 运行 Python 3 聚合脚本。可用 `TAILCTL_MAGPIE_HOST=local` 和 `TAILCTL_MAGPIE_PATH` 指定本机日志，或设 `TAILCTL_MAGPIE_DISABLE=1` 禁用。最近一次成功的汇总会写入 `$XDG_CACHE_HOME/tailctl/`（默认 `~/.cache/tailctl/`），20 秒内可复用。
+
+Antigravity CLI（`agy`）的本机 Token 统计默认以纯 Rust 离线扫描 `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`，并与 Magpie 结果合并展示（例如 `magpie@j1900 + agy`）。采集时自动过滤带 `/` 的 BYOK 转发模型以避免与 Magpie 重复统计，仅提取时间、模型与 token 计数，不输出对话正文或会话 ID，结果在内存中缓存 20 秒。可用 `TAILCTL_AGY_DIR` 指定数据目录（根目录或 `brain` 目录），或设 `TAILCTL_AGY_DISABLE=1` 禁用。
+
+JSON 报表和 HTTP 接口可能含窗口标题及网页地址，请只在受信任的环境分享。`tailctl archive`
+生成的 `VitusData` 归档与 rollups 不含标题、URL、路径、查询串和邮箱，可用于 git 同步，但会保留
+应用名、站点主机名、模型与 agent 名称，推送前请确认目标仓库的可见范围。
 
 窗口标题会原样写入本机 `~/.local/share/activitywatch/aw-server-rust/` 的 SQLite，
 不对外上传。aw-server 只监听 127.0.0.1；如需鉴权，设置 `AW_API_KEY`，tailctl 会以

@@ -21,6 +21,13 @@ pub struct CodexQuota {
     pub reset_target: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaIssue {
+    AuthRequired,
+    Unavailable,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct QuotaWindow {
     pub id: String,
@@ -34,6 +41,8 @@ pub struct QuotaWindow {
     pub read_at: Option<DateTime<FixedOffset>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<QuotaIssue>,
     #[serde(flatten)]
     pub balance: Balance,
     pub observed_used_pp: Option<f64>,
@@ -161,6 +170,11 @@ impl QuotaWindow {
             "已过期".into()
         } else if self.balance.disabled {
             "已停用".into()
+        } else if let Some(issue) = self.issue {
+            match issue {
+                QuotaIssue::AuthRequired => "需重登".into(),
+                QuotaIssue::Unavailable => "获取失败".into(),
+            }
         } else if let Some(text) = &self.credit {
             text.clone()
         } else if let Some(fraction) = self.balance.remaining_fraction {
@@ -193,6 +207,20 @@ impl QuotaWindow {
             || "—".into(),
             |time| time.with_timezone(&Local).format("%m-%d %H:%M").to_string(),
         )
+    }
+
+    pub fn compact_reset_label(&self, now: DateTime<Local>) -> Option<String> {
+        let local = self.balance.reset_time?.with_timezone(&Local);
+        let today = now.date_naive();
+        let reset_date = local.date_naive();
+        let formatted = if reset_date == today {
+            local.format("%H:%M").to_string()
+        } else if today.succ_opt() == Some(reset_date) {
+            local.format("明%H:%M").to_string()
+        } else {
+            local.format("%m-%d").to_string()
+        };
+        Some(formatted)
     }
 }
 
@@ -289,5 +317,86 @@ mod tests {
         after.windows[0].balance.remaining_fraction = Some(0.10);
         after.accumulate(&first, false);
         assert_eq!(after.windows[0].observed_used_pp, Some(12.0));
+    }
+
+    #[test]
+    fn compact_reset_label_formats_same_day_tomorrow_other_day_and_none() {
+        use chrono::TimeZone;
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 21, 19, 30, 0)
+            .single()
+            .unwrap();
+        let make = |y, m, d, hh, mm| QuotaWindow {
+            balance: Balance {
+                reset_time: Some(
+                    Local
+                        .with_ymd_and_hms(y, m, d, hh, mm, 0)
+                        .single()
+                        .unwrap()
+                        .fixed_offset(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            make(2026, 12, 21, 20, 36)
+                .compact_reset_label(now)
+                .as_deref(),
+            Some("20:36")
+        );
+        assert_eq!(
+            make(2026, 12, 22, 1, 20)
+                .compact_reset_label(now)
+                .as_deref(),
+            Some("明01:20")
+        );
+        assert_eq!(
+            make(2026, 12, 26, 1, 37)
+                .compact_reset_label(now)
+                .as_deref(),
+            Some("12-26")
+        );
+        assert_eq!(
+            make(2026, 12, 20, 12, 0)
+                .compact_reset_label(now)
+                .as_deref(),
+            Some("12-20")
+        );
+        assert_eq!(QuotaWindow::default().compact_reset_label(now), None);
+    }
+
+    #[test]
+    fn issue_labels_and_backward_compatible_json() {
+        let auth = QuotaWindow {
+            id: "codex/unknown".into(),
+            group: "codex".into(),
+            window: "unknown".into(),
+            issue: Some(QuotaIssue::AuthRequired),
+            ..Default::default()
+        };
+        assert_eq!(auth.remaining(), "需重登");
+        let auth_json = serde_json::to_string(&auth).unwrap();
+        assert!(auth_json.contains(r#""issue":"auth_required""#));
+
+        let unavailable = QuotaWindow {
+            issue: Some(QuotaIssue::Unavailable),
+            ..Default::default()
+        };
+        assert_eq!(unavailable.remaining(), "获取失败");
+        let unavailable_json = serde_json::to_string(&unavailable).unwrap();
+        assert!(unavailable_json.contains(r#""issue":"unavailable""#));
+
+        let plain = QuotaWindow::default();
+        assert_eq!(plain.remaining(), "未知");
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("issue"));
+
+        // Existing cached YYYY-MM-DD.json without `issue` must still deserialize cleanly.
+        let legacy: QuotaWindow = serde_json::from_str(
+            r#"{"id":"codex/unknown","group":"codex","window":"unknown","remaining_fraction":null,"remaining_amount":null,"reset_time":null,"disabled":false,"observed_used_pp":null,"observed_used_amount":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.issue, None);
     }
 }

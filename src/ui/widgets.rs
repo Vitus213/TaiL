@@ -4,10 +4,14 @@
 //! `UiState` + `DashboardBundle`, every view borrows data by shared reference
 //! with ZERO per-frame deep clones.
 
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, TimeZone, Timelike};
 use tiny_skia::Color;
 
-use crate::domain::{CategoryUsage, EnrichedApp, TimelineBlock, format_duration, format_tokens};
+use crate::domain::{
+    CategoryUsage, EnrichedApp, OverviewHeatMode, OverviewHeatRange, OverviewHeatmapSummary,
+    TimelineBlock, TokenDayUsage, TokenHistorySummary, TokenRange, compute_heat_levels,
+    format_duration, format_tokens,
+};
 use crate::ui::canvas::{Canvas, FontEngine, IconCache, Rect};
 use crate::ui::theme::*;
 
@@ -62,6 +66,9 @@ pub enum HitAction {
     SetLight(bool),
     BrowseDate(NaiveDate),
     PickDate(NaiveDate),
+    SetTokenRange(crate::domain::TokenRange),
+    SetOverviewHeatMode(crate::domain::OverviewHeatMode),
+    SetOverviewHeatRange(crate::domain::OverviewHeatRange),
     FilterCategory(Option<String>),
     FilterDomain(Option<String>),
     SelectGroup(String),
@@ -383,6 +390,349 @@ impl RenderCtx<'_, '_> {
         }
     }
 
+    fn history_day<'a>(
+        history: &'a TokenHistorySummary,
+        date: NaiveDate,
+    ) -> Option<&'a TokenDayUsage> {
+        history
+            .heatmap_days
+            .iter()
+            .find(|day| day.date.parse::<NaiveDate>().ok() == Some(date))
+    }
+
+    fn token_heat_color(level: u8) -> Color {
+        if level == 0 {
+            track_bg()
+        } else {
+            color(current_palette().heat[level.min(4) as usize])
+        }
+    }
+
+    pub fn token_heatmap(
+        &mut self,
+        area: Rect,
+        history: &TokenHistorySummary,
+        selected: NaiveDate,
+    ) {
+        if history.heatmap_days.is_empty() {
+            self.empty_state(area, "暂无热力图数据");
+            return;
+        }
+        let anchor = history.date.parse::<NaiveDate>().unwrap_or(selected);
+        let end = anchor + Days::new(6 - anchor.weekday().num_days_from_monday() as u64);
+        let start = end - Days::new(370);
+        let mut dates = Vec::with_capacity(371);
+        let mut date = start;
+        while date <= end {
+            dates.push((
+                date,
+                Self::history_day(history, date)
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+            date = date.succ_opt().unwrap();
+        }
+        let totals: Vec<u64> = dates.iter().map(|(_, day)| day.total_tokens).collect();
+        let levels = compute_heat_levels(&totals);
+        let label_w = 20.0;
+        let label_h = 16.0;
+        let grid = Rect::new(
+            area.x + label_w,
+            area.y + label_h,
+            (area.w - label_w).max(1.0),
+            (area.h - label_h).max(1.0),
+        );
+        let pitch = (grid.w / 53.0).min(grid.h / 7.0);
+        let gap = (pitch * 0.22).clamp(1.5, 3.0);
+        let cell = (pitch - gap).max(4.0);
+        let radius = (cell * 0.24).clamp(1.5, 3.0);
+        let used_w = pitch * 53.0;
+        let used_h = pitch * 7.0;
+        let ox = grid.x + (grid.w - used_w).max(0.0) * 0.5 + (pitch - cell) * 0.5;
+        let oy = grid.y + (grid.h - used_h).max(0.0) * 0.5 + (pitch - cell) * 0.5;
+        for (row, label) in [(0, "一"), (2, "三"), (4, "五")] {
+            self.c.draw_text(
+                self.fonts,
+                label,
+                (area.x, oy + row as f32 * pitch + 1.0),
+                10.0,
+                false,
+                fg_3(),
+            );
+        }
+        let today = Local::now().date_naive();
+        let mut last_month_label_x = f32::NEG_INFINITY;
+        for (index, (day, usage)) in dates.iter().enumerate() {
+            let col = index / 7;
+            let row = index % 7;
+            let rect = Rect::new(ox + col as f32 * pitch, oy + row as f32 * pitch, cell, cell);
+            let level = levels[index];
+            self.c
+                .fill_rrect(rect, radius, Self::token_heat_color(level));
+            if level == 0 {
+                self.c
+                    .stroke_rrect(rect, radius, 1.0, color(current_palette().edge_soft));
+            }
+            if day.day() == 1 {
+                let label_x = rect.x;
+                if label_x - last_month_label_x >= 28.0 {
+                    self.c.draw_text(
+                        self.fonts,
+                        &format!("{}月", day.month()),
+                        (label_x, area.y + 1.0),
+                        10.0,
+                        false,
+                        fg_3(),
+                    );
+                    last_month_label_x = label_x;
+                }
+            }
+            if *day > today {
+                self.c
+                    .fill_rrect(rect, radius, tint(current_palette().edge_soft, 80));
+                continue;
+            }
+            let hot = self.hovered(rect);
+            if hot {
+                self.c.stroke_rrect(rect, radius, 1.5, cyan());
+            }
+            if *day == selected {
+                self.c.stroke_rrect(rect, radius, 1.5, fg());
+            } else if history.range == TokenRange::Week
+                && *day >= selected - Days::new(6)
+                && *day <= selected
+            {
+                self.c
+                    .stroke_rrect(rect, radius, 1.0, tint(current_palette().blue, 160));
+            }
+            let tip = if usage.total_tokens == 0 {
+                format!("{} · 无消耗", day.format("%Y-%m-%d"))
+            } else {
+                format!(
+                    "{} · {} · {} 次",
+                    day.format("%Y-%m-%d"),
+                    format_tokens(usage.total_tokens),
+                    usage.requests
+                )
+            };
+            self.tip(rect, tip);
+            self.hit(rect, HitAction::PickDate(*day));
+        }
+    }
+
+    pub fn token_month_calendar(
+        &mut self,
+        area: Rect,
+        history: &TokenHistorySummary,
+        selected: NaiveDate,
+    ) {
+        let anchor = history.date.parse::<NaiveDate>().unwrap_or(selected);
+        let first = anchor.with_day(1).unwrap();
+        let next = first.checked_add_months(Months::new(1)).unwrap();
+        let days = (next - first).num_days() as u32;
+        let weeks = ((first.weekday().num_days_from_monday() + days + 6) / 7) as usize;
+        let calendar_w = (area.w * 0.64).max(1.0);
+        let calendar = Rect::new(area.x, area.y, calendar_w, area.h);
+        let rhythm = Rect::new(
+            area.x + calendar_w + 24.0,
+            area.y,
+            (area.w - calendar_w - 24.0).max(1.0),
+            area.h,
+        );
+        let header_y = calendar.y + 1.0;
+        let gap = 4.0;
+        let grid_y = calendar.y + 20.0;
+        let cell = (((calendar.w - gap * 6.0) / 7.0)
+            .min((calendar.h - 20.0 - gap * (weeks.saturating_sub(1) as f32)) / weeks as f32))
+        .max(6.0);
+        for (column, label) in ["一", "二", "三", "四", "五", "六", "日"]
+            .iter()
+            .enumerate()
+        {
+            let x = calendar.x + column as f32 * (cell + gap) + cell * 0.5;
+            self.c
+                .draw_text_centered(self.fonts, label, (x, header_y + 9.0), 11.0, false, fg_3());
+        }
+        let totals: Vec<u64> = (1..=days)
+            .map(|day| {
+                Self::history_day(history, first + Days::new((day - 1) as u64))
+                    .map_or(0, |v| v.total_tokens)
+            })
+            .collect();
+        let levels = compute_heat_levels(&totals);
+        for day_num in 1..=days {
+            let day = first + Days::new((day_num - 1) as u64);
+            let slot = first.weekday().num_days_from_monday() as usize + day_num as usize - 1;
+            let row = slot / 7;
+            let column = slot % 7;
+            let rect = Rect::new(
+                calendar.x + column as f32 * (cell + gap),
+                grid_y + row as f32 * (cell + gap),
+                cell,
+                cell,
+            );
+            self.c.fill_rrect(
+                rect,
+                5.0_f32.min(cell * 0.25),
+                Self::token_heat_color(levels[(day_num - 1) as usize]),
+            );
+            self.c.draw_text_centered(
+                self.fonts,
+                &day_num.to_string(),
+                (
+                    rect.x + rect.w * 0.5,
+                    rect.y + rect.h * 0.5 - 11.0_f32.min(cell) * 0.54,
+                ),
+                11.0_f32.min(cell),
+                true,
+                if levels[(day_num - 1) as usize] >= 3 {
+                    bg_base()
+                } else {
+                    fg()
+                },
+            );
+            let usage = Self::history_day(history, day).cloned().unwrap_or_default();
+            let hot = self.hovered(rect);
+            if hot {
+                self.c
+                    .stroke_rrect(rect, 5.0_f32.min(cell * 0.25), 1.5, cyan());
+            }
+            if day == selected {
+                self.c
+                    .stroke_rrect(rect, 5.0_f32.min(cell * 0.25), 1.5, fg());
+            }
+            let tip = if usage.total_tokens == 0 {
+                format!("{} · 无消耗", day.format("%Y-%m-%d"))
+            } else {
+                format!(
+                    "{} · {} · {} 次",
+                    day.format("%Y-%m-%d"),
+                    format_tokens(usage.total_tokens),
+                    usage.requests
+                )
+            };
+            self.tip(rect, tip);
+            self.hit(rect, HitAction::PickDate(day));
+        }
+        let mut week_values = vec![0u64; weeks];
+        for day_num in 1..=days {
+            let day = first + Days::new((day_num - 1) as u64);
+            let slot = first.weekday().num_days_from_monday() as usize + day_num as usize - 1;
+            week_values[slot / 7] = week_values[slot / 7]
+                .saturating_add(Self::history_day(history, day).map_or(0, |v| v.total_tokens));
+        }
+        let max_week = week_values.iter().copied().max().unwrap_or(1).max(1);
+        self.c.draw_text(
+            self.fonts,
+            "周节奏",
+            (rhythm.x, rhythm.y + 1.0),
+            16.0,
+            true,
+            fg_2(),
+        );
+        for (week, value) in week_values.iter().enumerate() {
+            let y = rhythm.y + 26.0 + week as f32 * ((rhythm.h - 28.0) / weeks as f32).max(12.0);
+            self.c.draw_text(
+                self.fonts,
+                &format!("第{}周", week + 1),
+                (rhythm.x, y + 1.0),
+                10.0,
+                false,
+                fg_3(),
+            );
+            let bar = Rect::new(rhythm.x + 34.0, y, (rhythm.w - 96.0).max(8.0), 8.0);
+            self.c.fill_rrect(bar, 4.0, track_bg());
+            self.c.fill_rrect(
+                Rect {
+                    w: bar.w * (*value as f32 / max_week as f32),
+                    ..bar
+                },
+                4.0,
+                accent(),
+            );
+            self.c.draw_text_right(
+                self.fonts,
+                &format_tokens(*value),
+                (rhythm.x + rhythm.w, y + 1.0),
+                10.0,
+                true,
+                fg_2(),
+            );
+        }
+    }
+
+    pub fn token_trend_chart(
+        &mut self,
+        area: Rect,
+        history: &TokenHistorySummary,
+        selected: NaiveDate,
+    ) {
+        if history.trend.is_empty() {
+            self.empty_state(area, "暂无趋势数据");
+            return;
+        }
+        let max_v = history
+            .trend
+            .iter()
+            .map(|v| v.total_tokens as f64)
+            .fold(1.0, f64::max);
+        let plot = self.chart_grid(area, max_v, true);
+        let slot = plot.w / history.trend.len() as f32;
+        let bar_w = (slot * 0.56).clamp(4.0, 24.0);
+        let base = plot.y + plot.h;
+        for (index, usage) in history.trend.iter().enumerate() {
+            let parsed = usage.date.parse::<NaiveDate>().ok();
+            let click_date = parsed.unwrap_or_else(|| {
+                let month = NaiveDate::parse_from_str(&format!("{}-01", usage.date), "%Y-%m-%d")
+                    .unwrap_or(selected);
+                history
+                    .heatmap_days
+                    .iter()
+                    .filter_map(|day| day.date.parse::<NaiveDate>().ok())
+                    .filter(|day| day.year() == month.year() && day.month() == month.month())
+                    .filter(|day| {
+                        Self::history_day(history, *day).is_some_and(|value| value.total_tokens > 0)
+                    })
+                    .max()
+                    .unwrap_or(month)
+            });
+            let cx = plot.x + (index as f32 + 0.5) * slot;
+            let bh = ((usage.total_tokens as f64 / max_v) as f32 * plot.h * self.ease)
+                .max(if usage.total_tokens == 0 { 3.0 } else { 5.0 });
+            let rect = Rect::new(cx - bar_w * 0.5, base - bh, bar_w, bh);
+            let hit = Rect::new(cx - slot * 0.48, plot.y, slot * 0.96, plot.h + 24.0);
+            let active = click_date == selected;
+            self.c.fill_rrect_vgrad(
+                rect,
+                bar_w * 0.35,
+                if active { fg() } else { accent() },
+                cyan(),
+            );
+            self.tip(
+                hit,
+                format!("{} · {}", usage.date, format_tokens(usage.total_tokens)),
+            );
+            self.hit(hit, HitAction::PickDate(click_date));
+            let label = if history.range == TokenRange::Year {
+                usage.date.get(5..7).map_or_else(
+                    || usage.date.clone(),
+                    |m| format!("{}月", m.trim_start_matches('0')),
+                )
+            } else {
+                click_date.format("%d").to_string()
+            };
+            self.c.draw_text_centered(
+                self.fonts,
+                &label,
+                (cx, base + 7.0),
+                10.0,
+                active,
+                if active { accent() } else { fg_3() },
+            );
+        }
+    }
+
+    /// 7-day trend bar + spline chart with optional daily goal dashed line.
     /// 7-day trend bar + spline chart with optional daily goal dashed line.
     pub fn trend_chart(
         &mut self,
@@ -495,6 +845,422 @@ impl RenderCtx<'_, '_> {
         }
     }
 
+    pub fn overview_heatmap(
+        &mut self,
+        card: Rect,
+        summary: Option<&OverviewHeatmapSummary>,
+        selected: NaiveDate,
+        mode: OverviewHeatMode,
+        range: OverviewHeatRange,
+        loading: bool,
+    ) {
+        self.c.draw_card(card, R_CARD, false);
+        let compact = card.h < 150.0;
+        let header_h = if compact { 34.0 } else { 40.0 };
+        let cy = card.y + header_h * 0.5;
+        self.c.draw_icon_pulse(card.x + 22.0, cy, 8.0, accent());
+        self.c.draw_text(
+            self.fonts,
+            "活动节奏",
+            (card.x + 38.0, cy - 8.0),
+            if compact { 14.0 } else { 15.0 },
+            true,
+            fg(),
+        );
+        let period = match range {
+            OverviewHeatRange::Year => "近一年".to_owned(),
+            OverviewHeatRange::Month => selected.format("%Y 年 %-m 月").to_string(),
+        };
+        let period_w = self.fonts.measure(&period, 11.5, true) + 20.0;
+        let period_rect = Rect::new(card.x + 118.0, cy - 12.0, period_w, 24.0);
+        self.button(
+            period_rect,
+            &period,
+            false,
+            HitAction::SetOverviewHeatRange(range),
+        );
+        let metric_w = if compact { 40.0 } else { 46.0 };
+        let range_w = 38.0;
+        let gap = 4.0;
+        let group_w = metric_w * 3.0 + range_w * 2.0 + gap * 4.0 + 10.0;
+        let mut x = card.x + card.w - 14.0 - group_w;
+        for value in [
+            OverviewHeatMode::Dual,
+            OverviewHeatMode::Screen,
+            OverviewHeatMode::Tokens,
+        ] {
+            let metric_w = self.fonts.measure(value.label(), 14.0, true) + 18.0;
+            let r = Rect::new(x, cy - 12.0, metric_w, 24.0);
+            self.button(
+                r,
+                value.label(),
+                mode == value,
+                HitAction::SetOverviewHeatMode(value),
+            );
+            x += metric_w + gap;
+        }
+        x += 10.0;
+        for value in [OverviewHeatRange::Month, OverviewHeatRange::Year] {
+            let r = Rect::new(x, cy - 12.0, range_w, 24.0);
+            self.button(
+                r,
+                if value == OverviewHeatRange::Month {
+                    "月"
+                } else {
+                    "年"
+                },
+                range == value,
+                HitAction::SetOverviewHeatRange(value),
+            );
+            x += range_w + gap;
+        }
+        let body = Rect::new(
+            card.x + 16.0,
+            card.y + header_h + 8.0,
+            card.w - 32.0,
+            (card.h - header_h - 18.0).max(1.0),
+        );
+        let left_w = body.w * 0.72;
+        let left = Rect::new(body.x, body.y, (left_w - 9.0).max(1.0), body.h);
+        let divider_x = body.x + left_w;
+        self.c.stroke_line(
+            divider_x,
+            body.y,
+            divider_x,
+            body.y + body.h,
+            1.0,
+            color(current_palette().edge_soft),
+        );
+        let right = Rect::new(
+            divider_x + 10.0,
+            body.y,
+            (body.x + body.w - divider_x - 10.0).max(1.0),
+            body.h,
+        );
+        let Some(summary) = summary else {
+            self.empty_state(
+                body,
+                if loading {
+                    "正在读取活动节奏…"
+                } else {
+                    "暂无活动节奏数据"
+                },
+            );
+            return;
+        };
+        let active_values: Vec<u64> = summary
+            .days
+            .iter()
+            .map(|d| d.active_seconds.round() as u64)
+            .collect();
+        let token_values: Vec<u64> = summary.days.iter().map(|d| d.token_total).collect();
+        let active_levels = compute_heat_levels(&active_values);
+        let token_levels = compute_heat_levels(&token_values);
+        let day_at = |d: NaiveDate| summary.days.iter().position(|v| v.date == d.to_string());
+        let paint_cell = |ctx: &mut Self, rect: Rect, ai: u8, ti: u8| {
+            let screen = if ai == 0 {
+                track_bg()
+            } else {
+                color(current_palette().heat[ai.min(4) as usize])
+            };
+            let token = if ti == 0 {
+                track_bg()
+            } else {
+                token_heat_ramp()[ti.min(4) as usize]
+            };
+            match mode {
+                OverviewHeatMode::Dual => ctx.c.fill_rrect_diag(rect, 2.5, screen, token),
+                OverviewHeatMode::Screen => ctx.c.fill_rrect(rect, 2.5, screen),
+                OverviewHeatMode::Tokens => ctx.c.fill_rrect(rect, 2.5, token),
+            }
+            if (mode == OverviewHeatMode::Dual && ai == 0 && ti == 0)
+                || (mode == OverviewHeatMode::Screen && ai == 0)
+                || (mode == OverviewHeatMode::Tokens && ti == 0)
+            {
+                ctx.c
+                    .stroke_rrect(rect, 2.5, 1.0, color(current_palette().edge_soft));
+            }
+        };
+        match range {
+            OverviewHeatRange::Year => {
+                let grid = Rect::new(
+                    left.x + 18.0,
+                    left.y + 15.0,
+                    (left.w - 18.0).max(1.0),
+                    (left.h - 15.0).max(1.0),
+                );
+                let pitch = (grid.w / 53.0).min(grid.h / 7.0);
+                let cell = (pitch * 0.78).max(2.0);
+                let ox = grid.x + (grid.w - pitch * 53.0).max(0.0) * 0.5 + (pitch - cell) * 0.5;
+                let oy = grid.y + (grid.h - pitch * 7.0).max(0.0) * 0.5 + (pitch - cell) * 0.5;
+                for (row, label) in [(0, "一"), (2, "三"), (4, "五")] {
+                    self.c.draw_text(
+                        self.fonts,
+                        label,
+                        (left.x, oy + row as f32 * pitch),
+                        10.0,
+                        false,
+                        fg_3(),
+                    );
+                }
+                let mut month_x = f32::NEG_INFINITY;
+                for (index, day) in summary.days.iter().enumerate() {
+                    let col = index / 7;
+                    let row = index % 7;
+                    let rect =
+                        Rect::new(ox + col as f32 * pitch, oy + row as f32 * pitch, cell, cell);
+                    paint_cell(self, rect, active_levels[index], token_levels[index]);
+                    if let Ok(date) = day.date.parse::<NaiveDate>() {
+                        if date.day() == 1 && rect.x - month_x >= 28.0 {
+                            self.c.draw_text(
+                                self.fonts,
+                                &format!("{}月", date.month()),
+                                (rect.x, left.y),
+                                10.0,
+                                false,
+                                fg_3(),
+                            );
+                            month_x = rect.x;
+                        }
+                        if date <= Local::now().date_naive() {
+                            if date == selected {
+                                self.c.stroke_rrect(rect, 2.5, 1.5, fg());
+                            }
+                            if self.hovered(rect) {
+                                self.c.stroke_rrect(rect, 2.5, 1.5, cyan());
+                            }
+                            let tip = if day.active_seconds <= 0.0 && day.token_total == 0 {
+                                format!("{} · 无记录", date)
+                            } else {
+                                format!(
+                                    "{} · 屏幕 {} · Token {}",
+                                    date,
+                                    format_duration(day.active_seconds),
+                                    format_tokens(day.token_total)
+                                )
+                            };
+                            self.tip(rect, tip);
+                            self.hit(rect, HitAction::PickDate(date));
+                        }
+                    }
+                }
+            }
+            OverviewHeatRange::Month => {
+                let first = selected.with_day(1).unwrap();
+                let days = chrono::Months::new(1);
+                let last = first.checked_add_months(days).unwrap() - chrono::Days::new(1);
+                let weeks =
+                    ((first.weekday().num_days_from_monday() + last.day()) as usize).div_ceil(7);
+                let rhythm_w = (left.w * 0.32).max(112.0).min(180.0);
+                let cal = Rect::new(left.x, left.y, (left.w - rhythm_w - 28.0).max(1.0), left.h);
+                let cell = ((cal.w - 24.0) / 7.0)
+                    .min((cal.h - 20.0) / weeks as f32)
+                    .max(6.0);
+                for (i, label) in ["一", "二", "三", "四", "五", "六", "日"]
+                    .iter()
+                    .enumerate()
+                {
+                    self.c.draw_text_centered(
+                        self.fonts,
+                        label,
+                        (cal.x + i as f32 * (cell + 4.0) + cell * 0.5, cal.y + 7.0),
+                        10.0,
+                        false,
+                        fg_3(),
+                    );
+                }
+                for number in 1..=last.day() {
+                    let date = first + chrono::Days::new((number - 1) as u64);
+                    let slot =
+                        first.weekday().num_days_from_monday() as usize + number as usize - 1;
+                    let rect = Rect::new(
+                        cal.x + (slot % 7) as f32 * (cell + 4.0),
+                        cal.y + 17.0 + (slot / 7) as f32 * (cell + 4.0),
+                        cell,
+                        cell,
+                    );
+                    let (ai, ti) =
+                        day_at(date).map_or((0, 0), |i| (active_levels[i], token_levels[i]));
+                    paint_cell(self, rect, ai, ti);
+                    self.c.draw_text_centered(
+                        self.fonts,
+                        &number.to_string(),
+                        (
+                            rect.x + cell * 0.5,
+                            rect.y + cell * 0.5 - cell.min(11.0) * 0.54,
+                        ),
+                        cell.min(11.0),
+                        true,
+                        if ai.max(ti) >= 3 { bg_base() } else { fg() },
+                    );
+                    if date <= Local::now().date_naive() {
+                        if date == selected {
+                            self.c.stroke_rrect(rect, 2.5, 1.5, fg());
+                        }
+                        if self.hovered(rect) {
+                            self.c.stroke_rrect(rect, 2.5, 1.5, cyan());
+                        }
+                        let day = day_at(date).map(|i| &summary.days[i]);
+                        let tip = day.map_or_else(
+                            || format!("{} · 无记录", date),
+                            |d| {
+                                if d.active_seconds <= 0.0 && d.token_total == 0 {
+                                    format!("{} · 无记录", date)
+                                } else {
+                                    format!(
+                                        "{} · 屏幕 {} · Token {}",
+                                        date,
+                                        format_duration(d.active_seconds),
+                                        format_tokens(d.token_total)
+                                    )
+                                }
+                            },
+                        );
+                        self.tip(rect, tip);
+                        self.hit(rect, HitAction::PickDate(date));
+                    }
+                }
+                let rhythm = Rect::new(cal.x + cal.w + 24.0, left.y, rhythm_w, left.h);
+                self.c.draw_text(
+                    self.fonts,
+                    "周节奏",
+                    (rhythm.x, rhythm.y + 1.0),
+                    12.0,
+                    true,
+                    fg_2(),
+                );
+                let week_data: Vec<(f64, u64)> = (0..weeks)
+                    .map(|week| {
+                        summary
+                            .days
+                            .iter()
+                            .filter_map(|day| {
+                                let date = day.date.parse::<NaiveDate>().ok()?;
+                                let slot = first.weekday().num_days_from_monday() as usize
+                                    + date.day() as usize
+                                    - 1;
+                                (slot / 7 == week).then_some((day.active_seconds, day.token_total))
+                            })
+                            .fold((0.0, 0), |(s, t), (ds, dt)| (s + ds, t + dt))
+                    })
+                    .collect();
+                let max_week_seconds = week_data.iter().map(|(s, _)| *s).fold(1.0, f64::max);
+                for week in 0..weeks {
+                    let y = rhythm.y
+                        + 20.0
+                        + week as f32 * ((rhythm.h - 22.0) / weeks as f32).max(12.0);
+                    let (seconds, total_tokens) = week_data[week];
+                    let screen_text = format_duration(seconds);
+                    let token_text = format_tokens(total_tokens);
+                    let token_w = self.fonts.measure(&token_text, 9.0, true);
+                    let bar_x = rhythm.x + 40.0;
+                    let bar_right = rhythm.x + rhythm.w - token_w - 48.0;
+                    let bar_w = (bar_right - bar_x).max(0.0);
+                    if bar_w >= 12.0 {
+                        self.c
+                            .fill_rrect(Rect::new(bar_x, y + 2.0, bar_w, 5.0), 2.5, track_bg());
+                        self.c.fill_rrect(
+                            Rect::new(
+                                bar_x,
+                                y + 2.0,
+                                bar_w * (seconds / max_week_seconds) as f32,
+                                5.0,
+                            ),
+                            2.5,
+                            color(current_palette().heat[3]),
+                        );
+                    }
+                    self.c.draw_text(
+                        self.fonts,
+                        &format!("第{}周", week + 1),
+                        (rhythm.x, y - 1.0),
+                        10.0,
+                        false,
+                        fg_3(),
+                    );
+                    self.c.draw_text_right(
+                        self.fonts,
+                        &screen_text,
+                        (rhythm.x + rhythm.w - token_w - 8.0, y - 1.0),
+                        9.0,
+                        true,
+                        fg_2(),
+                    );
+                    self.c.draw_text_right(
+                        self.fonts,
+                        &token_text,
+                        (rhythm.x + rhythm.w, y - 1.0),
+                        9.0,
+                        true,
+                        token_heat_ramp()[4],
+                    );
+                }
+            }
+        }
+        let screen = format_duration(summary.total_active_seconds);
+        let token = format_tokens(summary.total_tokens);
+        let row_font = if right.h >= 100.0 { 16.0 } else { 13.0 };
+        self.c
+            .fill_circle(right.x + 5.0, right.y + 9.0, 3.0, accent());
+        self.c.draw_text(
+            self.fonts,
+            &format!("屏幕 {}", screen),
+            (right.x + 14.0, right.y + 2.0),
+            row_font,
+            true,
+            fg(),
+        );
+        self.c
+            .fill_circle(right.x + 5.0, right.y + 31.0, 3.0, token_heat_ramp()[4]);
+        self.c.draw_text(
+            self.fonts,
+            &format!("Token {}", token),
+            (right.x + 14.0, right.y + 24.0),
+            row_font,
+            true,
+            fg(),
+        );
+        self.c.draw_text(
+            self.fonts,
+            &format!(
+                "协同 {} 天 · 达标 {} 天",
+                summary.synergy_days, summary.goal_met_days
+            ),
+            (
+                right.x,
+                right.y + if right.h >= 100.0 { 52.0 } else { 46.0 },
+            ),
+            10.5,
+            false,
+            fg_3(),
+        );
+        let legend_y = right.y + if right.h >= 100.0 { 75.0 } else { 64.0 };
+        self.c
+            .fill_rrect(Rect::new(right.x, legend_y + 2.0, 8.0, 8.0), 2.0, accent());
+        self.c.draw_text(
+            self.fonts,
+            "↖时长",
+            (right.x + 16.0, legend_y + 1.0),
+            10.0,
+            false,
+            fg_3(),
+        );
+        self.c.fill_rrect(
+            Rect::new(right.x + 44.0, legend_y + 2.0, 8.0, 8.0),
+            2.0,
+            token_heat_ramp()[4],
+        );
+        self.c.draw_text(
+            self.fonts,
+            "↘Token",
+            (right.x + 56.0, legend_y + 1.0),
+            10.0,
+            false,
+            fg_3(),
+        );
+    }
+
+    /// Category distribution ring + interactive legend (clicking legend filters Apps view!).
     /// Category distribution ring + interactive legend (clicking legend filters Apps view!).
     pub fn category_donut(
         &mut self,
@@ -503,24 +1269,28 @@ impl RenderCtx<'_, '_> {
         focus_score: u32,
         active_pct: u32,
     ) {
-        let cx = card.x + 86.0;
+        let compact = card.w < 300.0;
+        let (cx, radius, stroke) = if compact {
+            (card.x + 62.0, 42.0, 11.0)
+        } else {
+            (card.x + 86.0, 54.0, 14.0)
+        };
         let cy = card.y + card.h * 0.5 + 14.0;
-        let radius = 54.0_f32;
-        self.c.stroke_circle(cx, cy, radius, 14.0, track_bg());
+        self.c.stroke_circle(cx, cy, radius, stroke, track_bg());
 
         let total: f32 = categories.iter().map(|x| x.seconds as f32).sum();
         if total > 0.0 {
             let mut angle = -std::f32::consts::FRAC_PI_2;
-            let gap = if categories.len() > 1 { 0.08 } else { 0.0 };
+            let gap = if categories.len() > 1 { 0.09 } else { 0.0 };
             for cat in categories {
                 let frac = (cat.seconds as f32) / total;
                 let sweep = (frac * std::f32::consts::TAU * self.ease - gap).max(0.02);
-                self.c.stroke_arc(
+                self.c.stroke_arc_butt(
                     (cx, cy),
                     radius,
-                    angle,
+                    angle + gap * 0.5,
                     sweep,
-                    14.0,
+                    stroke,
                     category_color(&cat.category),
                 );
                 angle += frac * std::f32::consts::TAU * self.ease;
@@ -544,7 +1314,7 @@ impl RenderCtx<'_, '_> {
             accent(),
         );
 
-        let lx = cx + radius + 22.0;
+        let lx = cx + radius + if compact { 16.0 } else { 22.0 };
         let max_lw = (card.x + card.w - lx - 14.0).max(60.0);
         let visible = categories.len().min(((card.h - 50.) / 17.) as usize).max(1);
         let spacing = ((card.h - 50.) / visible as f32).floor().min(30.);

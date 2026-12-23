@@ -7,19 +7,23 @@
 
 mod quota;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::domain::TokenSummary;
-use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{StoredDayBucket, TokenHistorySummary, TokenRange, TokenSummary};
+use chrono::{Local, NaiveDate};
 
 const CACHE_TTL: Duration = Duration::from_secs(20);
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_HOST: &str = "j1900";
 const DEFAULT_PATH: &str = "/home/vitus/.config/magpie/usage.jsonl";
 
@@ -95,10 +99,36 @@ impl CacheState {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HistoryDisk {
+    version: u8,
+    offset: u64,
+    size: u64,
+    days: BTreeMap<String, StoredDayBucket>,
+}
+
+impl Default for HistoryDisk {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            offset: 0,
+            size: 0,
+            days: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedHistoryStore {
+    fetched_at: Instant,
+    disk: HistoryDisk,
+}
+
 #[derive(Clone)]
 pub struct MagpieClient {
     config: Arc<MagpieConfig>,
     cache: Arc<Mutex<CacheState>>,
+    history_cache: Arc<Mutex<Option<CachedHistoryStore>>>,
 }
 
 impl MagpieClient {
@@ -106,6 +136,7 @@ impl MagpieClient {
         Self {
             config: Arc::new(config),
             cache: Arc::new(Mutex::new(CacheState::default())),
+            history_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -176,6 +207,73 @@ impl MagpieClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .store(date, summary.clone());
+        summary
+    }
+
+    pub fn history(&self, date: NaiveDate, range: TokenRange, force: bool) -> TokenHistorySummary {
+        if !self.config.enabled {
+            return TokenHistorySummary::from_day_buckets(
+                date,
+                range,
+                self.config.source_label(),
+                false,
+                Some("已禁用 Magpie 采集".into()),
+                &BTreeMap::new(),
+            );
+        }
+        if !force {
+            let state = self.history_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = state
+                .as_ref()
+                .filter(|cached| cached.fetched_at.elapsed() < HISTORY_CACHE_TTL)
+            {
+                return TokenHistorySummary::from_day_buckets(
+                    date,
+                    range,
+                    self.config.source_label(),
+                    true,
+                    None,
+                    &cached.disk.days,
+                );
+            }
+        }
+        let mut disk = read_history_disk(&self.config).unwrap_or_default();
+        let result = if matches!(
+            self.config.host.as_deref(),
+            None | Some("local" | "localhost")
+        ) {
+            refresh_local_history(&self.config.path, &mut disk, date).map(|_| ())
+        } else {
+            refresh_remote_history(&self.config, &mut disk)
+        };
+        let summary = match result {
+            Ok(()) => {
+                write_history_disk(&self.config, &disk);
+                TokenHistorySummary::from_day_buckets(
+                    date,
+                    range,
+                    self.config.source_label(),
+                    true,
+                    None,
+                    &disk.days,
+                )
+            }
+            Err(error) => TokenHistorySummary::from_day_buckets(
+                date,
+                range,
+                self.config.source_label(),
+                false,
+                Some(error),
+                &disk.days,
+            ),
+        };
+        self.history_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(CachedHistoryStore {
+                fetched_at: Instant::now(),
+                disk,
+            });
         summary
     }
 
@@ -294,6 +392,262 @@ fn write_disk_cache(config: &MagpieConfig, summary: &TokenSummary) {
     }
 }
 
+fn history_cache_key(config: &MagpieConfig) -> u64 {
+    cache_key(config)
+}
+
+fn history_file_path(config: &MagpieConfig) -> Option<PathBuf> {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
+    Some(base.join(format!(
+        "tailctl/magpie-history-{:016x}.json",
+        history_cache_key(config)
+    )))
+}
+
+fn read_history_disk(config: &MagpieConfig) -> Option<HistoryDisk> {
+    let file = fs::File::open(history_file_path(config)?).ok()?;
+    let disk: HistoryDisk = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    (disk.version == 1).then_some(disk)
+}
+
+fn write_history_disk(config: &MagpieConfig, disk: &HistoryDisk) {
+    let Some(path) = history_file_path(config) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(disk) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        if fs::rename(&tmp, &path).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+            return;
+        }
+    }
+    let _ = fs::remove_file(tmp);
+}
+
+fn refresh_local_history(
+    path: &str,
+    disk: &mut HistoryDisk,
+    anchor: NaiveDate,
+) -> Result<bool, String> {
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("无法读取 Magpie 历史: {error}"))?;
+    let file_size = file.metadata().map_err(|error| error.to_string())?.len();
+    let reset = file_size < disk.offset;
+    let start = if reset { 0 } else { disk.offset };
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let complete_len = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut delta = BTreeMap::new();
+    for line in bytes[..complete_len]
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        record_magpie_line(line, &mut delta);
+    }
+    if reset {
+        disk.days.clear();
+    }
+    for (date, bucket) in delta {
+        disk.days.entry(date).or_default().merge(&bucket);
+    }
+    disk.offset = start.saturating_add(complete_len as u64);
+    disk.size = file_size;
+    prune_old_hourly(&mut disk.days, anchor);
+    Ok(reset)
+}
+
+fn record_magpie_line(line: &[u8], days: &mut BTreeMap<String, StoredDayBucket>) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return;
+    };
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    let Some(timestamp) = object.get("t").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if timestamp.len() < 13 {
+        return;
+    }
+    let date = &timestamp[..10];
+    let hour = timestamp[11..13].parse::<usize>().unwrap_or(24);
+    let input = object
+        .get("in")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output = object
+        .get("out")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = object
+        .get("cache_read")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = object
+        .get("cache_write")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let model = object
+        .get("model")
+        .or_else(|| object.get("served"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let provider = object
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let agent = object
+        .get("agent")
+        .or_else(|| object.get("callerKeyName"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    days.entry(date.to_owned()).or_default().add_event(
+        hour,
+        model,
+        provider,
+        agent,
+        input,
+        output,
+        cache_read,
+        cache_write,
+    );
+}
+
+fn prune_old_hourly(days: &mut BTreeMap<String, StoredDayBucket>, anchor: NaiveDate) {
+    let cutoff = anchor
+        .checked_sub_days(chrono::Days::new(13))
+        .unwrap_or(anchor);
+    for (date, bucket) in days.iter_mut() {
+        if date
+            .parse::<NaiveDate>()
+            .ok()
+            .is_some_and(|day| day < cutoff)
+        {
+            bucket.hourly_tokens = [0; 24];
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteHistoryResult {
+    new_offset: u64,
+    file_size: u64,
+    reset: bool,
+    delta_days: BTreeMap<String, StoredDayBucket>,
+}
+
+fn refresh_remote_history(config: &MagpieConfig, disk: &mut HistoryDisk) -> Result<(), String> {
+    let script = build_python_history_parser(&config.path, disk.offset);
+    let offset = disk.offset.to_string();
+    let output = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=3",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            config.host.as_deref().unwrap_or_default(),
+            "python3",
+            "-",
+            &offset,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            child.wait_with_output()
+        })
+        .map_err(|error| format!("无法执行 Magpie 历史 ssh: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let result: RemoteHistoryResult = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("解析 Magpie 历史失败: {error}"))?;
+    if result.reset {
+        disk.days.clear();
+    }
+    for (date, bucket) in result.delta_days {
+        disk.days.entry(date).or_default().merge(&bucket);
+    }
+    disk.offset = result.new_offset;
+    disk.size = result.file_size;
+    prune_old_hourly(&mut disk.days, Local::now().date_naive());
+    Ok(())
+}
+
+fn build_python_history_parser(path: &str, offset: u64) -> String {
+    let path_json = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"import json, os, sys
+path={path_json}
+last=int(sys.argv[1]) if len(sys.argv)>1 else {offset}
+size=os.path.getsize(path)
+reset=size < last
+start=0 if reset else last
+with open(path,'rb') as f:
+    f.seek(start); data=f.read()
+end=data.rfind(b'\n')+1
+rows={{}}
+for raw in data[:end].split(b'\n'):
+    if not raw: continue
+    try: ev=json.loads(raw)
+    except Exception: continue
+    ts=ev.get('t') if isinstance(ev,dict) else None
+    if not isinstance(ts,str) or len(ts)<13: continue
+    d=ts[:10]; h=int(ts[11:13]) if ts[11:13].isdigit() else 24
+    i=int(ev.get('in') or 0); o=int(ev.get('out') or 0); r=int(ev.get('cache_read') or 0); w=int(ev.get('cache_write') or 0); total=i+o+r+w
+    b=rows.setdefault(d,{{'requests':0,'input_tokens':0,'output_tokens':0,'cache_read_tokens':0,'cache_write_tokens':0,'total_tokens':0,'hourly_tokens':[0]*24,'models':[],'agents':[],'_models':{{}},'_agents':{{}}}})
+    b['requests']+=1; b['input_tokens']+=i; b['output_tokens']+=o; b['cache_read_tokens']+=r; b['cache_write_tokens']+=w; b['total_tokens']+=total
+    if h<24: b['hourly_tokens'][h]+=total
+    model=ev.get('model') or ev.get('served') or 'unknown'; provider=ev.get('provider') or 'unknown'; agent=ev.get('agent') or ev.get('callerKeyName') or 'unknown'
+    mk=(model,provider); m=b['_models'].setdefault(mk,[0,0,0,0,0,0]); m[0]+=1; m[1]+=i; m[2]+=o; m[3]+=r; m[4]+=w; m[5]+=total
+    a=b['_agents'].setdefault(agent,[0,0]); a[0]+=1; a[1]+=total
+for b in rows.values():
+    b['models']=[{{'model':k[0],'provider':k[1],'requests':v[0],'input_tokens':v[1],'output_tokens':v[2],'cache_read_tokens':v[3],'cache_write_tokens':v[4],'total_tokens':v[5]}} for k,v in b.pop('_models').items()]
+    b['agents']=[{{'agent':k,'requests':v[0],'total_tokens':v[1]}} for k,v in b.pop('_agents').items()]
+print(json.dumps({{'new_offset':start+end,'file_size':size,'reset':reset,'delta_days':rows}},separators=(',',':')))
+"#
+    )
+}
+
 #[test]
 fn cache_separates_hosts_and_paths() {
     let mut config = MagpieConfig {
@@ -398,4 +752,34 @@ print(json.dumps({{
 }}))
 "#
     )
+}
+
+#[test]
+fn incremental_history_keeps_partial_lines_and_resets_after_truncate() {
+    let root = std::env::temp_dir().join(format!("tailctl-magpie-history-{}", std::process::id()));
+    let path = root.join("usage.jsonl");
+    let _ = fs::create_dir_all(&root);
+    let today = Local::now().date_naive();
+    let first = format!(r#"{{"t":"{today}T03:00:00","in":1,"out":2,"cache_read":3,"model":"m"}}"#);
+    let partial =
+        format!(r#"{{"t":"{today}T04:00:00","in":10,"out":20,"cache_read":30,"model":"m""#);
+    fs::write(&path, format!("{first}\n{partial}")).unwrap();
+    let mut disk = HistoryDisk::default();
+    assert!(!refresh_local_history(path.to_str().unwrap(), &mut disk, today).unwrap());
+    assert_eq!(disk.days[&today.to_string()].total_tokens, 6);
+    let old_offset = disk.offset;
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"}\n").unwrap();
+    assert!(!refresh_local_history(path.to_str().unwrap(), &mut disk, today).unwrap());
+    assert_eq!(disk.offset > old_offset, true);
+    assert_eq!(disk.days[&today.to_string()].total_tokens, 66);
+    fs::write(
+        &path,
+        format!("{{\"t\":\"{today}T05:00:00\",\"in\":4,\"out\":0,\"cache_read\":0}}\n"),
+    )
+    .unwrap();
+    assert!(refresh_local_history(path.to_str().unwrap(), &mut disk, today).unwrap());
+    assert_eq!(disk.days.len(), 1);
+    assert_eq!(disk.days[&today.to_string()].total_tokens, 4);
+    let _ = fs::remove_dir_all(root);
 }

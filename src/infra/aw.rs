@@ -4,6 +4,9 @@
 //! `/buckets/` fetches so a full dashboard refresh avoids 4x redundant round-trips.
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +24,46 @@ const PAGE_SIZE: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+
+fn history_hash(base: &str, window: &str, afk: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in format!("{base}\0{window}\0{afk}").bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn load_aw_history_cache(path: &PathBuf) -> Result<BTreeMap<NaiveDate, f64>> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(BTreeMap::new());
+    };
+    let raw: BTreeMap<String, f64> =
+        serde_json::from_slice(&bytes).context("decoding AW history cache")?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(date, seconds)| date.parse().ok().map(|date| (date, seconds)))
+        .collect())
+}
+
+fn write_aw_history_cache(path: &PathBuf, values: &BTreeMap<NaiveDate, f64>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let raw: BTreeMap<String, f64> = values
+        .iter()
+        .map(|(date, seconds)| (date.to_string(), *seconds))
+        .collect();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(&raw)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(tmp, path)?;
+    Ok(())
+}
 
 mod day;
 use day::DayRead;
@@ -42,11 +85,24 @@ pub struct AwClient {
     afk_bucket: String,
     local_host_header: bool,
     authorization: Option<String>,
+    overview_cache: Arc<Mutex<Option<OverviewCache>>>,
+}
+
+#[derive(Clone)]
+struct OverviewCache {
+    at: Instant,
+    start: NaiveDate,
+    end: NaiveDate,
+    today: NaiveDate,
+    values: BTreeMap<NaiveDate, f64>,
+    available: bool,
 }
 
 #[derive(Deserialize)]
 struct Bucket {
     hostname: String,
+    #[serde(default)]
+    created: Option<DateTime<Utc>>,
     #[serde(default)]
     client: String,
     #[serde(rename = "type")]
@@ -59,6 +115,8 @@ struct Bucket {
 struct BucketMetadata {
     #[serde(default)]
     end: Option<DateTime<Utc>>,
+    #[serde(default)]
+    created: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +237,7 @@ impl AwClient {
             afk_bucket: format!("aw-watcher-afk_{host}"),
             local_host_header,
             authorization,
+            overview_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -205,6 +264,141 @@ impl AwClient {
         Ok(format!(
             "ActivityWatch {} ({})",
             info.version, info.hostname
+        ))
+    }
+
+    pub fn earliest_bucket_date(&self) -> Option<NaiveDate> {
+        let buckets: BucketMap = self.get("/buckets/").ok()?;
+        buckets
+            .iter()
+            .filter(|(name, bucket)| {
+                bucket.hostname == self.host
+                    && (name.starts_with("aw-watcher-window_")
+                        || name.starts_with("aw-watcher-afk_")
+                        || name.starts_with("aw-watcher-web-"))
+            })
+            .filter_map(|(_, bucket)| {
+                bucket
+                    .created
+                    .or_else(|| bucket.metadata.as_ref().and_then(|meta| meta.created))
+            })
+            .map(|created| created.with_timezone(&Local).date_naive())
+            .min()
+    }
+
+    /// Loads daily active seconds for the overview without touching dashboard snapshot state.
+    pub fn overview_history(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+        force: bool,
+    ) -> Result<(BTreeMap<NaiveDate, f64>, bool)> {
+        let today = Local::now().date_naive();
+        if !force {
+            if let Some(cache) = self.overview_cache.lock().unwrap().as_ref()
+                && cache.at.elapsed() < Duration::from_secs(60)
+                && cache.start == start
+                && cache.end == end
+                && cache.today == today
+            {
+                return Ok((cache.values.clone(), cache.available));
+            }
+        }
+        let path = self.history_cache_path();
+        let mut values = load_aw_history_cache(&path)?;
+        values.retain(|date, _| *date < today);
+        let past_end = end.min(today.pred_opt().unwrap_or(today));
+        let mut available = false;
+        if let Ok(buckets) = self.get::<BucketMap>("/buckets/") {
+            let created = buckets
+                .get(&self.window_bucket)
+                .and_then(|bucket| bucket.created)
+                .or_else(|| {
+                    buckets
+                        .get(&self.window_bucket)
+                        .and_then(|bucket| bucket.metadata.as_ref())
+                        .and_then(|meta| meta.created)
+                })
+                .map(|created| created.with_timezone(&Local).date_naive());
+            let fetch_start = created.map_or(start, |created| created.max(start));
+            let missing: Vec<NaiveDate> = if fetch_start <= past_end {
+                let mut dates = Vec::new();
+                let mut date = fetch_start;
+                while date <= past_end {
+                    if !values.contains_key(&date) {
+                        dates.push(date);
+                    }
+                    date = date.succ_opt().unwrap();
+                }
+                dates
+            } else {
+                Vec::new()
+            };
+            if !missing.is_empty() {
+                let periods: Vec<String> = missing
+                    .iter()
+                    .map(|date| {
+                        let (left, right) = day_bounds(*date)?;
+                        Ok(format!("{}/{}", left.to_rfc3339(), right.to_rfc3339()))
+                    })
+                    .collect::<Result<_>>()?;
+                let query = format!(
+                    r#"
+                    windows = query_bucket("{}");
+                    afk = query_bucket("{}");
+                    awake = period_union(filter_keyvals(afk, "status", ["not-afk"]), []);
+                    active = filter_period_intersect(filter_keyvals_regex(windows, "app", ".+"), awake);
+                    return {{"seconds": sum_durations(active)}};
+                "#,
+                    self.window_bucket, self.afk_bucket
+                );
+                let result: Vec<QueryDay> =
+                    self.query(&periods, &query, "overview daily active totals")?;
+                ensure!(
+                    result.len() == missing.len(),
+                    "ActivityWatch returned {} of {} daily totals",
+                    result.len(),
+                    missing.len()
+                );
+                for (date, day) in missing.into_iter().zip(result) {
+                    values.insert(date, day.seconds.max(0.0));
+                }
+            }
+            available = buckets.contains_key(&self.window_bucket);
+            if start <= today && today <= end {
+                if let Ok(snapshot) = self.snapshot(today) {
+                    values.insert(today, snapshot.active_seconds.max(0.0));
+                    available = true;
+                }
+            }
+            values.retain(|date, _| *date >= start && *date <= end && *date < today);
+            write_aw_history_cache(&path, &values)?;
+        }
+        available |= !values.is_empty();
+        let output: BTreeMap<NaiveDate, f64> = values
+            .iter()
+            .filter(|(date, _)| **date >= start && **date <= end)
+            .map(|(date, seconds)| (*date, *seconds))
+            .collect();
+        *self.overview_cache.lock().unwrap() = Some(OverviewCache {
+            at: Instant::now(),
+            start,
+            end,
+            today,
+            values: output.clone(),
+            available,
+        });
+        Ok((output, available))
+    }
+
+    fn history_cache_path(&self) -> PathBuf {
+        let root = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        root.join("tailctl").join(format!(
+            "aw-history-{:016x}.json",
+            history_hash(&self.base, &self.window_bucket, &self.afk_bucket)
         ))
     }
 
@@ -1069,9 +1263,11 @@ mod tests {
 
     #[test]
     fn interval_path_buckets_active_time_per_hour() {
-        let local = Local::now().date_naive().and_hms_opt(23, 30, 0).unwrap();
-        let start = Local.from_local_datetime(&local).single().unwrap();
-        let base = DateTime::from_timestamp(start.timestamp() - 1_800, 0).unwrap();
+        let local = Local
+            .from_local_datetime(&Local::now().date_naive().and_hms_opt(23, 30, 0).unwrap())
+            .single()
+            .unwrap();
+        let base = DateTime::from_timestamp(local.timestamp() - 1_800, 0).unwrap();
         let windows = [event(base.timestamp() + 1_800, 3_600, Some("editor"), None)];
         let afk = [event(
             base.timestamp() + 1_800,
@@ -1084,5 +1280,26 @@ mod tests {
         assert_eq!(seconds(totals.hourly[23]), 1_800);
         assert_eq!(seconds(totals.hourly[0]), 1_800);
         assert_eq!(seconds(totals.apps["editor"]), 3_600);
+    }
+
+    #[test]
+    fn aw_history_cache_is_private_and_atomic() {
+        let root = std::env::temp_dir().join(format!("tail-aw-history-{}", std::process::id()));
+        let path = root.join("aw-history-test.json");
+        let mut values = BTreeMap::new();
+        values.insert(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), 42.5);
+        write_aw_history_cache(&path, &values).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions();
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("2026-12-01"));
+        assert!(!contents.contains("window") && !contents.contains("title"));
+        assert_eq!(load_aw_history_cache(&path).unwrap(), values);
+        assert!(!root.join("aw-history-test.json.tmp").exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

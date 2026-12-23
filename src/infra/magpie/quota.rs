@@ -1,7 +1,7 @@
 //! Magpie quota snapshots and explicitly confirmed Codex resets. Logins stay in Magpie.
 mod reset;
 use super::{MagpieClient, cache_key};
-use crate::domain::quota::{Balance, CodexQuota, QuotaDay, QuotaWindow};
+use crate::domain::quota::{Balance, CodexQuota, QuotaDay, QuotaIssue, QuotaWindow};
 use crate::infra::quota_store;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate};
@@ -43,6 +43,33 @@ fn timestamp(raw: Option<&str>) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw?)
         .ok()
         .map(|t| t.timestamp())
+}
+
+fn classify_error(error: Option<&str>) -> Option<QuotaIssue> {
+    let message = error?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    let auth = [
+        "signed out",
+        "sign in",
+        "sign-in",
+        "revoked",
+        "unauthorized",
+        "reauth",
+        "token refresh",
+        "expired token",
+        "401",
+        "login",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    Some(if auth {
+        QuotaIssue::AuthRequired
+    } else {
+        QuotaIssue::Unavailable
+    })
 }
 
 impl Card {
@@ -121,10 +148,46 @@ struct Gateway {
 }
 
 fn parse(input: &[u8]) -> Result<Vec<QuotaWindow>> {
-    let mut cards = serde_json::from_slice::<Gateway>(input)
+    parse_cards(gateway_cards(input)?)
+}
+
+fn gateway_cards(input: &[u8]) -> Result<Vec<Card>> {
+    Ok(serde_json::from_slice::<Gateway>(input)
         .ok()
         .context("Magpie 网关额度格式无效")?
-        .data;
+        .data)
+}
+
+fn merge_codex(gateway: &[u8], fresh: &[u8]) -> Result<Vec<QuotaWindow>> {
+    let mut cards = gateway_cards(gateway)?;
+    let refreshed: Vec<Card> = serde_json::from_slice(fresh)
+        .ok()
+        .context("Codex 刷新格式无效")?;
+    ensure!(
+        !refreshed.is_empty()
+            && refreshed.iter().all(|c| {
+                c.provider == "codex"
+                    && c.error.as_deref().unwrap_or_default().is_empty()
+                    && c.read_at.is_some()
+                    && !c.windows.is_empty()
+            }),
+        "Codex 刷新失败"
+    );
+    // A partial result must not renumber accounts or restore an older reading.
+    ensure!(
+        cards.iter().filter(|c| c.provider == "codex").all(|old| {
+            refreshed.iter().any(|new| {
+                (old.user.is_empty() || new.user == old.user) && new.read_at >= old.read_at
+            })
+        }),
+        "Codex 账号或采样时间不匹配"
+    );
+    cards.retain(|c| c.provider != "codex");
+    cards.extend(refreshed);
+    parse_cards(cards)
+}
+
+fn parse_cards(mut cards: Vec<Card>) -> Result<Vec<QuotaWindow>> {
     // Provider order changes with activity. Match a plan and its credit by the same user,
     // but only expose the provider ID and a local ordinal, never a login, alias or error.
     cards.retain(|card| {
@@ -195,11 +258,14 @@ fn parse(input: &[u8]) -> Result<Vec<QuotaWindow>> {
                         ..row("balance")
                     });
                 } else if card.windows.is_empty() {
-                    rows.push(row(if card.kind == "balance" {
-                        "balance"
-                    } else {
-                        "unknown"
-                    }));
+                    rows.push(QuotaWindow {
+                        issue: classify_error(card.error.as_deref()),
+                        ..row(if card.kind == "balance" {
+                            "balance"
+                        } else {
+                            "unknown"
+                        })
+                    });
                 }
             }
         }
@@ -223,6 +289,18 @@ impl MagpieClient {
             return Ok(day);
         }
         quota_store::record(source, parse(&self.gateway_quotas()?)?, false)
+    }
+
+    pub fn refresh_codex(&self, source: &str) -> Result<QuotaDay> {
+        let gateway = self.gateway_quotas()?;
+        let output = self
+            .host_command("20s")
+            .args(["magpie", "quota", "refresh", "codex", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        ensure!(output.status.success(), "Codex 刷新失败");
+        quota_store::record(source, merge_codex(&gateway, &output.stdout)?, false)
     }
 
     fn remote_host(&self) -> Option<&str> {
@@ -276,6 +354,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_codex_replaces_old_inventory_and_keeps_other_providers() {
+        let old = br#"{"data":[{"provider":"codex","resets":{"count":1},"windows":[{"name":"7 days","remaining":0}]},{"provider":"zhipu","windows":[{"name":"5h","remaining":42}]}]}"#;
+        let fresh = br#"[{"provider":"codex","user":"private","readAt":"2026-12-17T14:02:11+08:00","windows":[{"name":"7 days","remaining":100}]}]"#;
+        let rows = merge_codex(old, fresh).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].remaining(), "100.00%");
+        assert_eq!(rows[0].codex.as_ref().unwrap().reset_card_count, None);
+        assert_eq!(rows[1].remaining(), "42.00%");
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        for bad in [
+            "[]",
+            r#"[{"provider":"codex","error":"private"}]"#,
+            r#"[{"provider":"other"}]"#,
+        ] {
+            assert!(merge_codex(old, bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn gateway_includes_subscription_only_accounts_and_unavailable_balances() {
         let input = br#"{"object":"list","data":[
             {"provider":"codex","kind":"subscription","pin":"private-id","user":"private-login",
@@ -287,7 +384,11 @@ mod tests {
         assert_eq!(rows[0].window, "weekly");
         assert_eq!(rows[0].remaining(), "98.00%");
         assert_eq!(rows[1].window, "balance");
-        assert_eq!(rows[1].remaining(), "未知");
+        assert_eq!(rows[1].remaining(), "获取失败");
+        assert_eq!(
+            rows[1].issue,
+            Some(crate::domain::quota::QuotaIssue::Unavailable)
+        );
         assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
     }
 
@@ -426,7 +527,61 @@ mod tests {
         let money = find("zhipu #2", "balance");
         assert_eq!(money.remaining(), "$-12.75");
         assert_eq!(money.used(), "—");
-        assert_eq!(find("glm", "unknown").remaining(), "未知");
+        assert_eq!(find("glm", "unknown").remaining(), "获取失败");
+        assert_eq!(
+            find("glm", "unknown").issue,
+            Some(crate::domain::quota::QuotaIssue::Unavailable)
+        );
+    }
+
+    #[test]
+    fn classifies_upstream_errors_without_persisting_raw_text_or_logins() {
+        use crate::domain::quota::QuotaIssue;
+
+        let input = serde_json::json!({"data": [
+            {"provider": "codex", "kind": "subscription", "user": "alice@example.com", "windows": [],
+             "error": "Codex is signed out (token refresh failed); sign in to this account again"},
+            {"provider": "claude", "kind": "subscription", "user": "bob@example.com", "windows": [],
+             "error": "bob@example.com's sign-in was revoked; sign in again"},
+            {"provider": "auth-http", "kind": "subscription", "windows": [], "error": "HTTP 401 Unauthorized"},
+            {"provider": "auth-reauth", "kind": "subscription", "windows": [], "error": "REAUTH needed: expired token"},
+            {"provider": "auth-login", "kind": "subscription", "windows": [], "error": "Please login again"},
+            {"provider": "flaky", "kind": "plan", "user": "carol@example.com", "windows": [],
+             "error": "upstream gateway timeout for carol@example.com"},
+            {"provider": "blank", "kind": "plan", "windows": [], "error": "   "},
+            {"provider": "noerr", "kind": "plan", "windows": []}
+        ]});
+        let rows = parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let find = |group: &str| rows.iter().find(|w| w.group == group).unwrap();
+
+        for group in ["codex", "claude", "auth-http", "auth-reauth", "auth-login"] {
+            let row = find(group);
+            assert_eq!(row.issue, Some(QuotaIssue::AuthRequired), "{group}");
+            assert_eq!(row.remaining(), "需重登", "{group}");
+        }
+        assert_eq!(find("flaky").issue, Some(QuotaIssue::Unavailable));
+        assert_eq!(find("flaky").remaining(), "获取失败");
+        assert_eq!(find("blank").issue, None);
+        assert_eq!(find("blank").remaining(), "未知");
+        assert_eq!(find("noerr").issue, None);
+        assert_eq!(find("noerr").remaining(), "未知");
+
+        let json = serde_json::to_string(&rows).unwrap();
+        for forbidden in [
+            "signed out",
+            "token refresh",
+            "revoked",
+            "alice",
+            "bob",
+            "carol",
+            "example.com",
+            "401",
+            "Unauthorized",
+            "timeout",
+            "REAUTH",
+        ] {
+            assert!(!json.contains(forbidden), "leaked {forbidden} in {json}");
+        }
     }
 
     #[test]

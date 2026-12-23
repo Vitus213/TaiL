@@ -71,6 +71,39 @@ in
       default = "j1900";
       description = "SSH host (or `local`) providing Magpie usage.jsonl for token metrics; null disables.";
     };
+
+    archive.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Run `tailctl archive` on a timer to back up sanitized daily data.";
+    };
+
+    archive.dir = lib.mkOption {
+      type = lib.types.str;
+      default = "%h/work/VitusData/tail";
+      description = "Archive root; should be its own git repository.";
+    };
+
+    archive.onCalendar = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [
+        "00:10"
+        "23:30"
+      ];
+      description = "systemd OnCalendar expressions for the archive timer.";
+    };
+
+    archive.commit = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Commit changed archive files to git.";
+    };
+
+    archive.push = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Push to the configured upstream after committing (no-op without upstream).";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -162,6 +195,50 @@ in
       };
 
       Install.WantedBy = [ "default.target" ];
+    };
+
+    systemd.user.services.tailctl-archive = lib.mkIf cfg.archive.enable {
+      Unit = {
+        Description = "tailctl personal data archive (sanitized daily JSON + rollups)";
+        Documentation = "https://github.com/Vitus213/TaiL";
+        After = [ "network-online.target" ] ++ lib.optional cfg.server.enable "activitywatch.service";
+      };
+
+      Service = {
+        Type = "oneshot";
+        # `tailctl archive` takes the global --server/--host flags only; Magpie is selected by env.
+        ExecStart = lib.concatStringsSep " " (
+          [
+            (lib.getExe cfg.package)
+            "--server"
+            cfg.server.url
+            "archive"
+            "--dir"
+            cfg.archive.dir
+          ]
+          ++ lib.optionals (cfg.hostname != null) [
+            "--host"
+            cfg.hostname
+          ]
+          ++ lib.optional cfg.archive.commit "--commit"
+          ++ lib.optional cfg.archive.push "--push"
+        );
+        Environment = lib.optionals (cfg.web.magpieHost != null) [
+          "TAILCTL_MAGPIE_HOST=${cfg.web.magpieHost}"
+        ] ++ lib.optionals (cfg.web.magpieHost == null) [
+          "TAILCTL_MAGPIE_DISABLE=1"
+        ];
+      };
+    };
+
+    systemd.user.timers.tailctl-archive = lib.mkIf cfg.archive.enable {
+      Unit.Description = "Run tailctl archive twice a day";
+      Timer = {
+        OnCalendar = cfg.archive.onCalendar;
+        Persistent = true;
+        RandomizedDelaySec = "3m";
+      };
+      Install.WantedBy = [ "timers.target" ];
     };
   };
 }

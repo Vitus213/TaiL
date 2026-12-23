@@ -10,8 +10,9 @@ mod widgets;
 
 use crate::{
     domain::{
-        DashboardBundle, TitleUsage, TokenSummary, format_duration,
-        quota::{QuotaReport, QuotaWindow},
+        DashboardBundle, OverviewHeatMode, OverviewHeatRange, OverviewHeatmapSummary, TitleUsage,
+        TokenHistorySummary, TokenRange, TokenSummary, format_duration,
+        quota::{QuotaIssue, QuotaReport, QuotaWindow},
         rollup_categories,
     },
     infra::{aw::AwClient, categories::CategoryConfig, icons::IconResolver},
@@ -19,7 +20,7 @@ use crate::{
 };
 use anyhow::Result;
 use canvas::{Canvas, FontEngine, IconCache, Image};
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate};
 use std::{
     collections::HashMap,
     sync::{Arc, mpsc},
@@ -70,6 +71,11 @@ struct State {
     ease: f32,
     loading: bool,
     message: Option<String>,
+    token_range: TokenRange,
+    token_history: Option<TokenHistorySummary>,
+    token_history_loading: bool,
+    overview_heat_mode: OverviewHeatMode,
+    overview_heat_range: OverviewHeatRange,
 }
 struct App {
     state: State,
@@ -79,6 +85,8 @@ struct App {
     hits: Vec<HitBox>,
     tips: Vec<HoverTip>,
     pointer: (f32, f32),
+    overview_heatmap: Option<OverviewHeatmapSummary>,
+    overview_heatmap_loading: bool,
 }
 impl App {
     fn new(date: NaiveDate, icons: Arc<IconResolver>, config: CategoryConfig) -> Self {
@@ -101,6 +109,11 @@ impl App {
                 ease: 1.,
                 loading: true,
                 message: None,
+                token_range: TokenRange::Day,
+                token_history: None,
+                token_history_loading: false,
+                overview_heat_mode: OverviewHeatMode::Dual,
+                overview_heat_range: OverviewHeatRange::Year,
             },
             data: None,
             fonts: FontEngine::load_system(),
@@ -108,6 +121,8 @@ impl App {
             hits: vec![],
             tips: vec![],
             pointer: (-1., -1.),
+            overview_heatmap: None,
+            overview_heatmap_loading: false,
         }
     }
     fn accept(&mut self, mut bundle: DashboardBundle) {
@@ -152,7 +167,12 @@ impl App {
             py: self.pointer.1,
             ease: 1. - (1. - self.state.ease).powi(3),
         };
-        ctx.draw(&mut self.state, self.data.as_ref());
+        ctx.draw(
+            &mut self.state,
+            self.data.as_ref(),
+            self.overview_heatmap.as_ref(),
+            self.overview_heatmap_loading,
+        );
     }
     fn hit_test(&self, x: f32, y: f32) -> Option<HitAction> {
         self.hits
@@ -197,11 +217,21 @@ impl App {
                 s.config = cfg;
             }
             ToggleCalendar => s.calendar = s.calendar.is_none().then_some(s.date),
+            SetTokenRange(range) => {
+                s.token_range = range;
+                s.scroll = [0; 2];
+                s.token_history_loading = true;
+            }
+            SetOverviewHeatMode(mode) => s.overview_heat_mode = mode,
+            SetOverviewHeatRange(range) => s.overview_heat_range = range,
             BrowseDate(cursor) => s.calendar = Some(cursor),
             SwitchView(view) => {
                 s.view = view;
                 s.domain = None;
                 s.category = None;
+                if view == View::Tokens && s.token_history.is_none() {
+                    s.token_history_loading = true;
+                }
             }
             PrevDay => s.date = s.date.pred_opt().unwrap_or(s.date),
             NextDay => s.date = s.date.succ_opt().unwrap_or(s.date),
@@ -280,6 +310,8 @@ impl App {
             s.category = None;
             s.domain = None;
             s.selected_app = None;
+            s.token_history = None;
+            s.token_history_loading = true;
             s.loading = true;
         }
         if s.view != old_view || s.date != old_date {
@@ -292,6 +324,52 @@ impl App {
         }
         Ok(())
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn scroll_at(&mut self, pointer: (f32, f32), step: isize, width: f32, height: f32) {
+        if matches!(self.state.view, View::Tokens) && pointer.1 < token_band_bottom(height) {
+            return;
+        }
+        if self.state.view == View::Overview {
+            let body_y = 72.0;
+            let b1 = if height - 88.0 >= 600.0 { 74.0 } else { 64.0 };
+            let b2 = if height - 88.0 >= 600.0 { 166.0 } else { 130.0 };
+            if pointer.1 < body_y + b1 + GAP + b2 + GAP {
+                return;
+            }
+        }
+        let col = usize::from(
+            pointer.0 > (width + RAIL_W) * 0.5
+                && !matches!(self.state.view, View::Timeline | View::Quota),
+        );
+        self.state.scroll[col] = self.state.scroll[col].saturating_add_signed(step);
+    }
+}
+
+pub(super) fn token_band_heights(body_h: f32) -> [f32; 3] {
+    const MIN_H: f32 = 472.;
+    const MAX_H: f32 = 712.;
+    const MIN: [f32; 3] = [146., 152., 150.];
+    const MAX: [f32; 3] = [190., 214., 284.];
+    let available = (body_h - 2. * GAP).max(0.);
+    let t = ((body_h - MIN_H) / (MAX_H - MIN_H)).clamp(0., 1.);
+    let (b1, b2) = if body_h < MIN_H {
+        (
+            available * MIN[0] / (MIN_H - 2. * GAP),
+            available * MIN[1] / (MIN_H - 2. * GAP),
+        )
+    } else {
+        (
+            MIN[0] + (MAX[0] - MIN[0]) * t,
+            MIN[1] + (MAX[1] - MIN[1]) * t,
+        )
+    };
+    [b1, b2, (available - b1 - b2).max(0.)]
+}
+
+fn token_band_bottom(height: f32) -> f32 {
+    let body_h = (height - 88.).max(0.);
+    72. + token_band_heights(body_h)[0]
 }
 
 // Keep only the latest pending selection when a user pages through history quickly.
@@ -352,18 +430,37 @@ pub fn run(service: DashboardService) -> Result<()> {
         CategoryConfig::load(),
     );
     let aw = service.clone();
-    let magpie = service.clone();
+    let token_service = service.clone();
     let (refresh, days) = worker(move |date: NaiveDate| {
         (
             date,
             aw.activity(
                 date,
                 7,
-                TokenSummary::unavailable(&date.to_string(), "Magpie", "同步中"),
+                TokenSummary::unavailable(&date.to_string(), "Token", "同步中"),
             ),
         )
     });
-    let (sync, tokens) = worker(move |(date, force)| (date, magpie.load_tokens(date, force)));
+    let (sync, tokens) =
+        worker(move |(date, force)| (date, token_service.load_tokens(date, force)));
+    let history_service = service.clone();
+    let (history, histories) = worker(move |(date, range, force)| {
+        (
+            date,
+            range,
+            history_service.load_token_history(date, range, force),
+        )
+    });
+    let overview_service = service.clone();
+    let (overview_load, overview_results) = worker(
+        move |(date, range, force, goal): (NaiveDate, OverviewHeatRange, bool, f64)| {
+            (
+                date,
+                range,
+                overview_service.load_overview_heatmap(date, range, goal, force),
+            )
+        },
+    );
     let quota_service = service.clone();
     let (select, titles) = worker(move |(generation, date, id): (u64, NaiveDate, String)| {
         let result = service.load_titles(date, &id, 30);
@@ -382,6 +479,8 @@ pub fn run(service: DashboardService) -> Result<()> {
     });
     let mut query_quota = false;
     let mut pending_tokens = None;
+    let mut history_request = None;
+    let mut overview_request = None;
     let mut dirty = true;
     let mut request = Some(false);
     let mut last = Instant::now();
@@ -416,6 +515,13 @@ pub fn run(service: DashboardService) -> Result<()> {
             pending_tokens = None;
             app.state.loading = true;
             app.state.message = None;
+            if app.state.view == View::Tokens || app.state.token_history.is_some() {
+                history_request = Some((date, app.state.token_range, force));
+            }
+            if app.state.view == View::Overview || app.overview_heatmap.is_some() {
+                overview_request = Some((date, app.state.overview_heat_range, force));
+                app.overview_heatmap_loading = true;
+            }
             dirty = true;
         }
         for (day, result) in days.try_iter() {
@@ -435,6 +541,20 @@ pub fn run(service: DashboardService) -> Result<()> {
                 pending_tokens = Some(t);
             }
         }
+        for (day, range, summary) in histories.try_iter() {
+            if day == date && range == app.state.token_range {
+                app.state.token_history = Some(summary);
+                app.state.token_history_loading = false;
+                dirty = true;
+            }
+        }
+        for (day, range, summary) in overview_results.try_iter() {
+            if day == date && range == app.state.overview_heat_range {
+                app.overview_heatmap = Some(summary);
+                app.overview_heatmap_loading = false;
+                dirty = true;
+            }
+        }
         if let Some(d) = &mut app.data
             && let Some(t) = pending_tokens.take()
         {
@@ -444,6 +564,19 @@ pub fn run(service: DashboardService) -> Result<()> {
         let cache = &mut app.state.titles;
         for (generation, id, result) in titles.try_iter() {
             dirty |= cache.accept(generation, id, result);
+        }
+        if let Some((history_date, range, force)) = history_request.take() {
+            history.send((history_date, range, force))?;
+            app.state.token_history_loading = true;
+        }
+        if let Some((overview_date, range, force)) = overview_request.take() {
+            overview_load.send((
+                overview_date,
+                range,
+                force,
+                app.state.config.daily_goal_seconds(),
+            ))?;
+            app.overview_heatmap_loading = true;
         }
         if app.state.view == View::Apps
             && let Some(id) = &app.state.selected_app
@@ -508,13 +641,9 @@ pub fn run(service: DashboardService) -> Result<()> {
                         } => 1,
                         _ => -1,
                     };
-                    let col = usize::from(
-                        app.pointer.0 > (window.width() as f32 + RAIL_W) * 0.5
-                            && !matches!(app.state.view, View::Timeline | View::Quota),
-                    );
-                    let value = &mut app.state.scroll[col];
-                    *value = value.saturating_add_signed(step);
-                    dirty = true;
+                    let before = app.state.scroll;
+                    app.scroll_at(app.pointer, step, window.width() as f32, WINDOW_H as f32);
+                    dirty |= before != app.state.scroll;
                     None
                 }
                 InputEvent::Key { keycode } => app.key(keycode),
@@ -525,8 +654,28 @@ pub fn run(service: DashboardService) -> Result<()> {
                     return Ok(());
                 }
                 let force = action == HitAction::Refresh;
+                let open_tokens = matches!(action, HitAction::SwitchView(View::Tokens));
+                let open_overview = matches!(action, HitAction::SwitchView(View::Overview));
+                let set_range = match &action {
+                    HitAction::SetTokenRange(range) => Some(*range),
+                    _ => None,
+                };
+                let set_overview_range = match &action {
+                    HitAction::SetOverviewHeatRange(range) => Some(*range),
+                    _ => None,
+                };
                 if let Err(e) = app.act(action) {
                     app.state.message = Some(e.to_string());
+                }
+                if let Some(range) = set_range {
+                    history_request = Some((app.state.date, range, false));
+                } else if open_tokens {
+                    history_request = Some((app.state.date, app.state.token_range, false));
+                }
+                if let Some(range) = set_overview_range {
+                    overview_request = Some((app.state.date, range, false));
+                } else if open_overview && app.overview_heatmap.is_none() {
+                    overview_request = Some((app.state.date, app.state.overview_heat_range, false));
                 }
                 if force && app.state.view == View::Quota {
                     query_quota = true;
@@ -549,18 +698,80 @@ pub fn render_snapshot_png(service: DashboardService, out_path: &str) -> Result<
     app.render(&mut image.canvas());
     image.save_png(out_path)
 }
-fn quota_ring(row: &QuotaWindow, fonts: &mut FontEngine) -> Image {
+pub struct RingPreview {
+    pub tips: Vec<String>,
+    pub resets: Vec<String>,
+}
+
+fn ring_status(
+    row: &QuotaWindow,
+    source: &[QuotaWindow],
+    now: DateTime<Local>,
+) -> (&'static str, String, String) {
+    let with_reset = |mut text: String, window: &QuotaWindow| {
+        if window.balance.reset_time.is_some() {
+            text.push_str(&format!(" · {} 重置", window.reset_label()));
+        }
+        text
+    };
+    let compact = |window: &QuotaWindow| window.compact_reset_label(now).unwrap_or_default();
+    if row.expired {
+        return ("过期", with_reset("已过期".into(), row), String::new());
+    }
+    if row.balance.disabled {
+        if row.window == "5h"
+            && let Some(week) = source.iter().find(|w| {
+                w.group == row.group
+                    && w.window == "weekly"
+                    && !w.expired
+                    && !w.balance.disabled
+                    && w.balance.remaining_fraction.or(w.balance.remaining_amount) == Some(0.)
+            })
+        {
+            return (
+                "周耗尽",
+                with_reset("周额度耗尽".into(), week),
+                compact(week),
+            );
+        }
+        return ("停用", with_reset("上游停用".into(), row), compact(row));
+    }
+    if let Some(issue) = row.issue {
+        return match issue {
+            QuotaIssue::AuthRequired => ("需重登", "登录已失效，请重新登录".into(), String::new()),
+            QuotaIssue::Unavailable => ("异常", "上游查询失败，请稍后刷新".into(), String::new()),
+        };
+    }
+    let tip = if row.balance.remaining_fraction.is_some() || row.balance.remaining_amount.is_some()
+    {
+        format!("剩余 {}", row.remaining())
+    } else {
+        "额度未知".into()
+    };
+    ("—", with_reset(tip, row), compact(row))
+}
+
+fn quota_ring(row: &QuotaWindow, status: &str, fonts: &mut FontEngine) -> Image {
     let mut image = Image::new(52, 52, 2.0);
     let mut c = image.canvas();
-    let f = row.balance.remaining_fraction;
+    let f = row
+        .balance
+        .remaining_fraction
+        .filter(|_| !row.balance.disabled && !row.expired && row.issue.is_none());
     let color = match f {
         Some(v) if v <= 0.1 => rose(),
         Some(v) if v <= 0.25 => amber(),
         Some(_) if row.window == "weekly" => cyan(),
         Some(_) => accent(),
+        None if row.issue.is_some() => amber(),
         None => fg_3(),
     };
-    c.stroke_circle(26., 26., 22., 4., tint(current_palette().edge, 54));
+    let track = if f.is_none() && row.issue.is_some() {
+        tint(current_palette().amber, 110)
+    } else {
+        tint(current_palette().edge, 54)
+    };
+    c.stroke_circle(26., 26., 22., 4., track);
     let label = match f {
         Some(v) => {
             if v > 0. {
@@ -579,90 +790,220 @@ fn quota_ring(row: &QuotaWindow, fonts: &mut FontEngine) -> Image {
                 p => format!("{p:.0}%"),
             }
         }
-        None if row.expired => "过期".into(),
-        None if row.balance.disabled => "停用".into(),
-        None if row.balance.remaining_amount.is_some() => row.remaining(),
-        None => "—".into(),
+        None if row.balance.remaining_amount.is_some()
+            && !row.balance.disabled
+            && !row.expired
+            && row.issue.is_none() =>
+        {
+            row.remaining()
+        }
+        None => status.into(),
     };
     let px = 13.0_f32.min(36. / fonts.measure(&label, 13., true).max(1.) * 13.);
     c.draw_text_centered(fonts, &label, (26., 26. - px * 0.54), px, true, color);
     image
 }
 
-pub fn render_quota_rings(report: &QuotaReport, dir: &str) -> Result<()> {
+pub fn render_quota_rings(report: &QuotaReport, dir: &str) -> Result<RingPreview> {
     let _palette = use_palette(&CategoryConfig::load());
     std::fs::create_dir_all(dir)?;
     let mut fonts = FontEngine::load_system();
-    for (i, row) in report.windows().enumerate() {
-        if row.window != "balance" {
-            let path = format!("{dir}/tail-quota-{}.png", i + 1);
-            publish_png(quota_ring(row, &mut fonts), &path)?;
+    let now = Local::now();
+    // Keep tooltip, compact reset and PNG indices aligned, including non-rendered balance rows.
+    let mut tips = Vec::new();
+    let mut resets = Vec::new();
+    for source in report.antigravity.iter().chain(&report.magpie) {
+        for row in &source.windows {
+            if row.window == "balance" {
+                tips.push(String::new());
+                resets.push(String::new());
+                continue;
+            }
+            let (status, tip, reset) = ring_status(row, &source.windows, now);
+            tips.push(tip);
+            resets.push(reset);
+            let path = format!("{dir}/tail-quota-{}.png", tips.len());
+            publish_png(quota_ring(row, status, &mut fonts), &path)?;
         }
     }
-    Ok(())
+    Ok(RingPreview { tips, resets })
 }
 
-pub fn render_donut_png(client: &AwClient, out_path: &str, size: u32) -> Result<()> {
+/// Shared ring spec (aligned with Noctalia's Voiceless widget):
+/// `ring_w = (logical * 0.115).clamp(10.0, 20.0)`,
+/// `radius = (logical * 0.5 - ring_w * 0.65 - 4.0).max(ring_w * 0.5 + 2.0)`,
+/// centered `0.09 rad` gap at 12 o'clock and between slices, `LineCap::Butt`,
+/// size clamp `64..=512`, default `116`.
+#[derive(Debug)]
+pub struct DonutOptions {
+    pub size: u32,
+    /// Render only the transparent ring; Noctalia overlays its own `ui.label`.
+    pub no_labels: bool,
+    /// `#RRGGBB` slice colors, indexed by original top-6 app position.
+    pub series: Option<Vec<tiny_skia::Color>>,
+}
+
+const DONUT_GAP: f32 = 0.09;
+const DONUT_MIN_FRAC: f32 = 0.005;
+
+/// One ring slice; `frac` is its share of the full circle (all slices sum to 1.0).
+#[derive(Debug, PartialEq)]
+pub(crate) struct DonutSegment {
+    pub frac: f32,
+    pub color: tiny_skia::Color,
+}
+
+pub fn parse_series_colors(csv: &str) -> Result<Vec<tiny_skia::Color>> {
+    let colors = csv
+        .split(',')
+        .map(str::trim)
+        .map(|hex| {
+            let invalid =
+                || anyhow::anyhow!("`--series` 需要逗号分隔的 `#RRGGBB` 颜色，收到 `{hex}`");
+            let bytes = hex.as_bytes();
+            if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..].iter().all(u8::is_ascii_hexdigit)
+            {
+                return Err(invalid());
+            }
+            let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap();
+            Ok(color(
+                (channel(1) as u32) << 24
+                    | (channel(3) as u32) << 16
+                    | (channel(5) as u32) << 8
+                    | 0xff,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if colors.is_empty() {
+        anyhow::bail!("`--series` 需要逗号分隔的 `#RRGGBB` 颜色，不能为空");
+    }
+    Ok(colors)
+}
+
+/// Top-6 app seconds -> ring segments, normalized against `active_seconds`
+/// (or the top-6 sum when it is larger). Slices below 0.5% are not drawn on
+/// their own: their time lands in the muted `"其他"` remainder, which is
+/// omitted (and kept slices renormalized) when it is mere rounding dust.
+pub(crate) fn build_donut_segments(
+    slices: &[f32],
+    active_seconds: f64,
+    series: Option<&[tiny_skia::Color]>,
+) -> Vec<DonutSegment> {
+    let top6_sum: f32 = slices
+        .iter()
+        .take(6)
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    let total = if active_seconds.is_finite() && active_seconds > 0.0 {
+        active_seconds as f32
+    } else {
+        0.0
+    };
+    let total = top6_sum.max(total);
+    let other_color = tint(current_palette().muted, 112);
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    let series = series.filter(|s| !s.is_empty());
+    let mut kept: Vec<DonutSegment> = slices
+        .iter()
+        .take(6)
+        .enumerate()
+        .filter(|(_, v)| v.is_finite() && **v > 0.0 && **v / total >= DONUT_MIN_FRAC)
+        .map(|(i, v)| DonutSegment {
+            frac: v / total,
+            color: series.map_or_else(|| cat_color(i), |s| s[i % s.len()]),
+        })
+        .collect();
+    let kept_sum: f32 = kept.iter().map(|s| s.frac).sum();
+    let other = (1.0 - kept_sum).max(0.0);
+    if kept.is_empty() {
+        return vec![DonutSegment {
+            frac: 1.0,
+            color: other_color,
+        }];
+    }
+    if other >= DONUT_MIN_FRAC {
+        kept.push(DonutSegment {
+            frac: other,
+            color: other_color,
+        });
+    } else if other > 0.0 {
+        for s in &mut kept {
+            s.frac /= kept_sum;
+        }
+    }
+    kept
+}
+
+pub fn render_donut_png(client: &AwClient, out_path: &str, opts: &DonutOptions) -> Result<()> {
     let today = Local::now().date_naive();
 
     let snap = client.snapshot(today)?;
     let slices: Vec<f32> = snap.apps.iter().take(6).map(|a| a.seconds as f32).collect();
     let _palette = use_palette(&CategoryConfig::load());
-    render_donut_slices_png(&slices, snap.active_seconds, out_path, size)
+    render_donut_slices_png(&slices, snap.active_seconds, out_path, opts)
 }
 
 fn render_donut_slices_png(
     slices: &[f32],
     active_seconds: f64,
     out_path: &str,
-    size: u32,
+    opts: &DonutOptions,
 ) -> Result<()> {
-    let logical = size.clamp(96, 360);
+    let logical = opts.size.clamp(64, 512);
     let mut image = Image::new(logical, logical, 2.0);
     let mut c = image.canvas();
-    let mut fonts = FontEngine::load_system();
     let cx = logical as f32 * 0.5;
     let cy = logical as f32 * 0.5;
     let ring_w = (logical as f32 * 0.115).clamp(10.0, 20.0);
-    let radius = (logical as f32 * 0.5) - ring_w * 0.65 - 4.0;
+    let radius = (logical as f32 * 0.5 - ring_w * 0.65 - 4.0).max(ring_w * 0.5 + 2.0);
 
-    // Track ring
-    c.stroke_circle(cx, cy, radius, ring_w, tint(current_palette().edge, 32));
-
-    let total: f32 = slices.iter().copied().filter(|v| *v > 0.0).sum();
-    if total > 0.0 {
+    let segments = build_donut_segments(slices, active_seconds, opts.series.as_deref());
+    if segments.is_empty() {
+        // Empty state only: a non-empty ring keeps its gap pixels fully transparent.
+        c.stroke_circle(cx, cy, radius, ring_w, tint(current_palette().edge, 32));
+    } else if let [only] = segments.as_slice() {
+        c.stroke_circle(cx, cy, radius, ring_w, only.color);
+    } else {
         let mut angle = -std::f32::consts::FRAC_PI_2;
-        let gap = if slices.len() > 1 { 0.09 } else { 0.0 };
-        for (i, &v) in slices.iter().take(6).enumerate() {
-            if v <= 0.0 {
-                continue;
-            }
-            let frac = v / total;
-            let sweep = (frac * std::f32::consts::TAU - gap).max(0.03);
-            c.stroke_arc((cx, cy), radius, angle, sweep, ring_w, cat_color(i));
-            angle += frac * std::f32::consts::TAU;
+        for segment in &segments {
+            let slot = segment.frac * std::f32::consts::TAU;
+            // Narrow slots shrink to a thin centered arc instead of spilling over neighbours.
+            let (start, sweep) = if slot > DONUT_GAP + 0.012 {
+                (angle + DONUT_GAP * 0.5, slot - DONUT_GAP)
+            } else {
+                let sweep = (slot * 0.35).max(0.01);
+                (angle + (slot - sweep) * 0.5, sweep)
+            };
+            c.stroke_arc_butt((cx, cy), radius, start, sweep, ring_w, segment.color);
+            angle += slot;
         }
     }
 
-    let center_txt = format_duration(active_seconds);
-    let main_px = (logical as f32 * 0.155).clamp(14.0, 24.0);
-    let sub_px = (logical as f32 * 0.085).clamp(10.0, 13.0);
-    c.draw_text_centered(
-        &mut fonts,
-        &center_txt,
-        (cx, cy - main_px * 0.78),
-        main_px,
-        true,
-        fg(),
-    );
-    c.draw_text_centered(
-        &mut fonts,
-        "今日活跃",
-        (cx, cy + main_px * 0.35),
-        sub_px,
-        false,
-        fg_3(),
-    );
+    if !opts.no_labels {
+        let mut fonts = FontEngine::load_system();
+        let center_txt = format_duration(active_seconds);
+        let main_px = (logical as f32 * 0.155).clamp(14.0, 24.0);
+        let sub_px = (logical as f32 * 0.085).clamp(10.0, 13.0);
+        c.draw_text_centered(
+            &mut fonts,
+            &center_txt,
+            (cx, cy - main_px * 0.78),
+            main_px,
+            true,
+            fg(),
+        );
+        c.draw_text_centered(
+            &mut fonts,
+            "今日活跃",
+            (cx, cy + main_px * 0.35),
+            sub_px,
+            false,
+            fg_3(),
+        );
+    }
 
     publish_png(image, out_path)
 }
@@ -671,6 +1012,9 @@ fn publish_png(image: Image, out_path: &str) -> Result<()> {
     // Write atomically via temp sibling so Noctalia ui.image never reads a half-written PNG.
     let tmp = format!("{out_path}.tmp.{}", std::process::id());
     image.save_png(&tmp)?;
-    std::fs::rename(&tmp, out_path)?;
+    if let Err(err) = std::fs::rename(&tmp, out_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }

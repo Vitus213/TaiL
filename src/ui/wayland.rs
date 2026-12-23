@@ -149,6 +149,7 @@ struct WaylandState {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keys: KeyboardState,
 
     surface: Option<wl_surface::WlSurface>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
@@ -202,6 +203,7 @@ impl WaylandWindow {
             seat: None,
             pointer: None,
             keyboard: None,
+            keys: KeyboardState::default(),
             surface: None,
             xdg_surface: None,
             toplevel: None,
@@ -617,6 +619,48 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
     }
 }
 
+// wl_keyboard supplies Linux evdev codes, including the held keys on focus entry.
+#[derive(Default)]
+struct KeyboardState {
+    modifiers: std::collections::BTreeSet<u32>,
+}
+
+impl KeyboardState {
+    fn enter(&mut self, keys: &[u8]) {
+        self.modifiers.clear();
+        for bytes in keys.chunks_exact(4) {
+            self.press(u32::from_ne_bytes(bytes.try_into().unwrap()));
+        }
+    }
+
+    fn release(&mut self, key: u32) {
+        self.modifiers.remove(&key);
+    }
+
+    fn press(&mut self, keycode: u32) -> InputEvent {
+        const KEY_W: u32 = 17;
+        const LEFT_CTRL: u32 = 29;
+        const RIGHT_CTRL: u32 = 97;
+        match keycode {
+            // Both sides of Ctrl, Shift, Alt and Super.
+            LEFT_CTRL | RIGHT_CTRL | 42 | 54 | 56 | 100 | 125 | 126 => {
+                self.modifiers.insert(keycode);
+            }
+            KEY_W
+                if !self.modifiers.is_empty()
+                    && self
+                        .modifiers
+                        .iter()
+                        .all(|&k| matches!(k, LEFT_CTRL | RIGHT_CTRL)) =>
+            {
+                return InputEvent::Close;
+            }
+            _ => {}
+        }
+        InputEvent::Key { keycode }
+    }
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -626,13 +670,49 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-        {
-            state.events.push(InputEvent::Key { keycode: key });
+        match event {
+            wl_keyboard::Event::Enter { keys, .. } => state.keys.enter(&keys),
+            wl_keyboard::Event::Leave { .. } => state.keys.enter(&[]),
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                state.events.push(state.keys.press(key));
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Released),
+                ..
+            } => state.keys.release(key),
+            _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_close_shortcut_tracks_both_controls_and_focus() {
+        let mut keys = KeyboardState::default();
+        assert!(matches!(keys.press(17), InputEvent::Key { keycode: 17 }));
+        keys.press(29);
+        assert!(matches!(keys.press(17), InputEvent::Close));
+        keys.press(97);
+        keys.release(29);
+        assert!(matches!(keys.press(17), InputEvent::Close));
+        for extra in [42, 54, 56, 100, 125, 126] {
+            keys.press(extra);
+            assert!(matches!(keys.press(17), InputEvent::Key { keycode: 17 }));
+            keys.release(extra);
+        }
+        keys.release(97);
+        assert!(matches!(keys.press(17), InputEvent::Key { keycode: 17 }));
+        keys.enter(&29u32.to_ne_bytes());
+        assert!(matches!(keys.press(17), InputEvent::Close));
+        keys.enter(&[]);
+        assert!(matches!(keys.press(17), InputEvent::Key { keycode: 17 }));
     }
 }

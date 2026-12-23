@@ -443,6 +443,10 @@ impl Image {
             .canvas(self.pixels.data_mut())
             .expect("image dimensions match frame")
     }
+    #[cfg(test)]
+    pub(super) fn pixels_rgba8(&self) -> &[u8] {
+        self.pixels.data()
+    }
     pub fn save_png(self, path: &str) -> anyhow::Result<()> {
         let (width, height) = (self.pixels.width(), self.pixels.height());
         // PNG uses straight alpha. Reuse the allocation and tiny-skia's rounding.
@@ -529,6 +533,74 @@ impl Canvas<'_> {
         paint.anti_alias = true;
         self.pixmap
             .fill_path(&path, &paint, FillRule::Winding, self.xf(), None);
+    }
+    /// Fill a rounded rectangle split by a crisp, anti-aliased diagonal.
+    /// The top-left half uses `top_left`, and the bottom-right half uses `bottom_right`.
+    pub fn fill_rrect_diag(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        top_left: Color,
+        bottom_right: Color,
+    ) {
+        if top_left == bottom_right {
+            self.fill_rrect(rect, radius, top_left);
+            return;
+        }
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let x0 = ((rect.x * scale).floor() as i32).max(0);
+        let y0 = ((rect.y * scale).floor() as i32).max(0);
+        let x1 = (((rect.x + rect.w) * scale).ceil() as i32).min(self.phys_width() as i32);
+        let y1 = (((rect.y + rect.h) * scale).ceil() as i32).min(self.phys_height() as i32);
+        let half_w = rect.w * 0.5;
+        let half_h = rect.h * 0.5;
+        let radius = radius.min(half_w).min(half_h).max(0.0);
+        let inv_diag = (1.0 / (rect.w * rect.w) + 1.0 / (rect.h * rect.h)).sqrt();
+        let blend = |dst: &mut [u8], color: Color, coverage: f32| {
+            let alpha = (color.alpha() * coverage).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                return;
+            }
+            let inv = 1.0 - alpha;
+            let src = [color.red(), color.green(), color.blue()];
+            for (slot, value) in dst[..3].iter_mut().zip(src) {
+                *slot = ((value * alpha + (*slot as f32 / 255.0) * inv) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            dst[3] = ((alpha + dst[3] as f32 / 255.0 * inv) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        };
+        let width = self.phys_width() as usize;
+        let data = self.pixmap.data_mut();
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let lx = (px as f32 + 0.5) / scale;
+                let ly = (py as f32 + 0.5) / scale;
+                let qx = (lx - rect.x - half_w).abs() - (half_w - radius);
+                let qy = (ly - rect.y - half_h).abs() - (half_h - radius);
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let inside = qx.max(qy).min(0.0);
+                let sdf = outside + inside - radius;
+                let edge = (0.5 - sdf * scale).clamp(0.0, 1.0);
+                if edge == 0.0 {
+                    continue;
+                }
+                let signed = ((lx - (rect.x + half_w)) / rect.w
+                    + (ly - (rect.y + half_h)) / rect.h)
+                    / inv_diag
+                    * scale;
+                let split = (0.5 + signed * 0.5).clamp(0.0, 1.0);
+                let index = (py as usize * width + px as usize) * 4;
+                let dst = &mut data[index..index + 4];
+                blend(dst, top_left, edge * (1.0 - split));
+                blend(dst, bottom_right, edge * split);
+            }
+        }
     }
 
     pub fn fill_rrect_vgrad(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
@@ -686,14 +758,54 @@ impl Canvas<'_> {
             .stroke_path(&path, &paint, &stroke, self.xf(), None);
     }
 
+    /// Open arc with round caps (progress rings, refresh icon).
     pub fn stroke_arc(
         &mut self,
-        (cx, cy): (f32, f32),
+        center: (f32, f32),
         r: f32,
         start_rad: f32,
         sweep_rad: f32,
         width: f32,
         color: Color,
+    ) {
+        self.stroke_arc_with(
+            center,
+            r,
+            (start_rad, sweep_rad),
+            width,
+            color,
+            LineCap::Round,
+        );
+    }
+
+    /// Open arc with flat caps: adjacent segments never bleed into the gap between them.
+    pub fn stroke_arc_butt(
+        &mut self,
+        center: (f32, f32),
+        r: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        width: f32,
+        color: Color,
+    ) {
+        self.stroke_arc_with(
+            center,
+            r,
+            (start_rad, sweep_rad),
+            width,
+            color,
+            LineCap::Butt,
+        );
+    }
+
+    fn stroke_arc_with(
+        &mut self,
+        (cx, cy): (f32, f32),
+        r: f32,
+        (start_rad, sweep_rad): (f32, f32),
+        width: f32,
+        color: Color,
+        line_cap: LineCap,
     ) {
         if sweep_rad.abs() < 0.005 {
             return;
@@ -716,7 +828,7 @@ impl Canvas<'_> {
         paint.anti_alias = true;
         let stroke = Stroke {
             width,
-            line_cap: LineCap::Round,
+            line_cap,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
