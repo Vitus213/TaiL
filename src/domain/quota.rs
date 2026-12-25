@@ -14,6 +14,8 @@ pub struct Balance {
 /// Unix seconds for local formatting by the Noctalia panel. Card IDs stay in Magpie.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CodexQuota {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub credits: bool,
     pub subscription_until: Option<i64>,
     pub reset_card_count: Option<u32>,
     pub reset_card_expiries: Vec<i64>,
@@ -154,6 +156,14 @@ fn percent(fraction: f64) -> String {
 }
 
 impl QuotaWindow {
+    pub fn credits_available(&self) -> bool {
+        self.balance.remaining_fraction == Some(0.)
+            && self.codex.as_ref().is_some_and(|info| info.credits)
+            && !self.expired
+            && !self.balance.disabled
+            && self.issue.is_none()
+    }
+
     pub fn period(&self) -> &str {
         match self.window.as_str() {
             "weekly" => "每周",

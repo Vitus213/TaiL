@@ -1375,6 +1375,39 @@ fn quota_ring_status_matches_only_the_same_group_and_exact_zero() {
 }
 
 #[test]
+fn quota_ring_credits_require_an_active_exhausted_codex_window() {
+    let mut day = crate::domain::quota::QuotaDay::sample();
+    let row = &mut day.windows[0];
+    row.codex = Some(Box::new(
+        serde_json::from_str(r#"{"reset_card_expiries":[],"credits":true}"#).unwrap(),
+    ));
+    let now = day.observed_at.with_timezone(&Local);
+    for fraction in [None, Some(0.00001), Some(1.)] {
+        row.balance.remaining_fraction = fraction;
+        assert_ne!(ring_status(row, &[], now).0, "Credits");
+    }
+    row.balance.remaining_fraction = Some(0.);
+    let (status, tip, reset) = ring_status(row, &[], now);
+    assert_eq!(status, "Credits");
+    assert_eq!(
+        tip,
+        format!("周额度已用尽，可使用额外额度 · {} 重置", row.reset_label())
+    );
+    assert_eq!(reset, row.compact_reset_label(now).unwrap());
+    row.balance.disabled = true;
+    assert_eq!(ring_status(row, &[], now).0, "停用");
+    row.balance.disabled = false;
+    row.expired = true;
+    assert_eq!(ring_status(row, &[], now).0, "过期");
+    row.expired = false;
+    row.issue = Some(QuotaIssue::Unavailable);
+    assert_eq!(ring_status(row, &[], now).0, "异常");
+    row.issue = None;
+    row.codex.as_mut().unwrap().credits = false;
+    assert!(ring_status(row, &[], now).1.starts_with("剩余 0.00%"));
+}
+
+#[test]
 fn quota_ring_expired_issue_rasterization_and_preview_alignment() {
     use crate::domain::quota::{Balance, QuotaDay, QuotaIssue, QuotaReport};
     use chrono::TimeZone;

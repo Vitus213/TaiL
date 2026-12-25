@@ -73,7 +73,7 @@ fn classify_error(error: Option<&str>) -> Option<QuotaIssue> {
 }
 
 impl Card {
-    fn codex_quota(&self) -> CodexQuota {
+    fn codex_quota(&self, credits: bool) -> CodexQuota {
         let mut expiries = Vec::new();
         if let Some(resets) = &self.resets {
             if let Some(cards) = &resets.each {
@@ -88,6 +88,7 @@ impl Card {
             expiries.sort_unstable();
         }
         CodexQuota {
+            credits,
             subscription_until: timestamp(self.until.as_deref()),
             reset_card_count: self.resets.as_ref().and_then(|r| r.count),
             reset_card_expiries: expiries,
@@ -101,6 +102,8 @@ struct Window {
     name: String,
     remaining: Option<f64>,
     used: Option<f64>,
+    #[serde(default)]
+    credits: bool,
     #[serde(rename = "resetsAt")]
     reset: Option<DateTime<FixedOffset>>,
 }
@@ -212,12 +215,12 @@ fn parse_cards(mut cards: Vec<Card>) -> Result<Vec<QuotaWindow>> {
                 if duplicates_zhipu_plan(card, &cards) {
                     continue;
                 }
-                let row = |period: &str| QuotaWindow {
+                let row = |period: &str, credits: bool| QuotaWindow {
                     id: format!("{group}/{period}"),
                     group: group.clone(),
                     window: period.to_owned(),
                     read_at: card.read_at,
-                    codex: (card.provider == "codex").then(|| Box::new(card.codex_quota())),
+                    codex: (card.provider == "codex").then(|| Box::new(card.codex_quota(credits))),
                     ..Default::default()
                 };
                 for window in &card.windows {
@@ -247,7 +250,7 @@ fn parse_cards(mut cards: Vec<Card>) -> Result<Vec<QuotaWindow>> {
                             },
                             ..Default::default()
                         },
-                        ..row(period)
+                        ..row(period, window.credits)
                     });
                 }
                 if let Some(balance) = card.balance.as_deref().filter(|s| {
@@ -255,16 +258,19 @@ fn parse_cards(mut cards: Vec<Card>) -> Result<Vec<QuotaWindow>> {
                 }) {
                     rows.push(QuotaWindow {
                         credit: Some(balance.to_owned()),
-                        ..row("balance")
+                        ..row("balance", false)
                     });
                 } else if card.windows.is_empty() {
                     rows.push(QuotaWindow {
                         issue: classify_error(card.error.as_deref()),
-                        ..row(if card.kind == "balance" {
-                            "balance"
-                        } else {
-                            "unknown"
-                        })
+                        ..row(
+                            if card.kind == "balance" {
+                                "balance"
+                            } else {
+                                "unknown"
+                            },
+                            false,
+                        )
                     });
                 }
             }
@@ -293,8 +299,12 @@ impl MagpieClient {
 
     pub fn refresh_codex(&self, source: &str) -> Result<QuotaDay> {
         let gateway = self.gateway_quotas()?;
-        let output = self
-            .host_command("20s")
+        let mut command = self.host_command("20s");
+        // Non-interactive SSH may otherwise pick an older CLI that drops window credits.
+        if self.remote_host().is_some() {
+            command.arg(r#"PATH="$HOME/.local/bin:$PATH""#);
+        }
+        let output = command
             .args(["magpie", "quota", "refresh", "codex", "--json"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -370,6 +380,22 @@ mod tests {
         ] {
             assert!(merge_codex(old, bad.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn codex_credits_follow_the_refreshed_window_through_cache() {
+        let gateway = br#"{"data":[{"provider":"codex","windows":[
+            {"name":"5 hours","remaining":0,"credits":true}]}]}"#;
+        let fresh = br#"[{"provider":"codex","readAt":"2026-12-25T02:43:23Z","windows":[
+            {"name":"5 hours","remaining":0,"holdsWhy":"credits"},
+            {"name":"7 days","used":100,"credits":true}]}]"#;
+        assert!(parse(gateway).unwrap()[0].credits_available());
+        let rows = merge_codex(gateway, fresh).unwrap();
+        let saved = serde_json::to_vec(&rows).unwrap();
+        let cached: Vec<QuotaWindow> = serde_json::from_slice(&saved).unwrap();
+        assert!(!cached[0].credits_available());
+        assert!(cached[1].credits_available());
+        assert_eq!(cached[1].remaining(), "0.00%");
     }
 
     #[test]

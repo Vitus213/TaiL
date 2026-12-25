@@ -27,7 +27,8 @@ local function node(props)
     end
     return props
 end
-local ui=setmetatable({command=function(...) return {...} end},{__index=function() return node end})
+local ui=setmetatable({runtimeDir=noctalia.pluginDataDir,command=function(...) return {...} end},
+    {__index=function() return node end})
 local function require() return ui end
 do
 LUA
@@ -38,9 +39,16 @@ cat <<'LUA'
 local function render() labels={}; quota.view(function() end,render) end
 local function finish(i) now+=1; commands[i].finish({exitCode=0,stdout=data}) end
 local function forced(i) assert(commands[i] and table.find(commands[i].args,'--refresh-codex'),'missing forced read '..i) end
-publish('tail.refresh',true)
+-- Let the offline snapshot arrive while the initial live query is pending.
+local cached=table.remove(commands,1)
+assert(table.find(cached.args,'--cached'))
+cached.finish({exitCode=0,stdout=data})
 render(); buttons['codex-'..w.id].onRightClick(); finish(1); forced(2); finish(2)
 render(); assert(labels['1 张'] and labels['卡片到期'])
+assert(not labels['额外额度'])
+w.codex.credits=true; render(); assert(labels['可使用 Credits'] and labels['剩余 0.00%'])
+w.remaining_fraction=0.01; render(); assert(not labels['额外额度'])
+w.remaining_fraction=0; w.codex.credits=false; render(); assert(not labels['额外额度'])
 publish('tail.useReset',{target='old',id=w.id,revision=state.completedAt})
 assert(table.find(commands[3].args,'--confirm')); finish(3); forced(4)
 w.codex={reset_card_count=0}; w.remaining_fraction=1; finish(4); render()

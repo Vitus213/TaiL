@@ -742,6 +742,18 @@ fn ring_status(
             QuotaIssue::Unavailable => ("异常", "上游查询失败，请稍后刷新".into(), String::new()),
         };
     }
+    if row.credits_available() {
+        let period = if row.window == "weekly" {
+            "周"
+        } else {
+            row.period()
+        };
+        return (
+            "Credits",
+            with_reset(format!("{period}额度已用尽，可使用额外额度"), row),
+            compact(row),
+        );
+    }
     let tip = if row.balance.remaining_fraction.is_some() || row.balance.remaining_amount.is_some()
     {
         format!("剩余 {}", row.remaining())
@@ -758,7 +770,9 @@ fn quota_ring(row: &QuotaWindow, status: &str, fonts: &mut FontEngine) -> Image 
         .balance
         .remaining_fraction
         .filter(|_| !row.balance.disabled && !row.expired && row.issue.is_none());
+    let credits = row.credits_available();
     let color = match f {
+        _ if credits => amber(),
         Some(v) if v <= 0.1 => rose(),
         Some(v) if v <= 0.25 => amber(),
         Some(_) if row.window == "weekly" => cyan(),
@@ -773,6 +787,7 @@ fn quota_ring(row: &QuotaWindow, status: &str, fonts: &mut FontEngine) -> Image 
     };
     c.stroke_circle(26., 26., 22., 4., track);
     let label = match f {
+        _ if credits => status.into(),
         Some(v) => {
             if v > 0. {
                 c.stroke_arc(
